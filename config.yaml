@@ -1,0 +1,44 @@
+# ============================================================
+# 屏幕识别播报器 配置
+# 注意：tools/pick.py 会自动改写本文件里的 roi / targets，
+#      手写注释可能会被工具覆盖掉（改完记得备份）。
+# ============================================================
+
+# 你做模板、框 ROI 时使用的游戏窗口分辨率（基准坐标）
+reference_size: [1920, 1080]
+
+capture:
+  # window = 跟随游戏窗口（推荐，窗口移动/改大小都能跟）
+  # monitor = 抓整个显示器
+  mode: window
+  # 游戏窗口标题里包含的一段文字（用 tools/list_windows.py 查）
+  window_title: ""
+  # mode=monitor 时的显示器编号（1=主显示器）
+  monitor: 1
+  # 采集上限，60 足够；识别跟不上时降低这里没有意义，降 ROI 才有意义
+  target_fps: 60
+  # 基准分辨率下的兴趣区域 [x, y, w, h]，越小越快
+  roi: [0, 0, 1920, 1080]
+
+detector:
+  # 多尺度搜索：防止游戏分辨率/UI 缩放变化导致模板对不上
+  scales: [0.92, 0.96, 1.0, 1.04, 1.08]
+  grayscale: true
+  # 匹配前把画面缩小再匹配，速度提升明显（0.5 = 半分辨率匹配，坐标会自动还原）
+  downscale: 1.0
+
+targets:
+  # 一条 target = 一个要盯着的图标
+  # template    : 模板图路径（相对项目根目录）
+  # threshold   : 匹配阈值 0~1，先给 0.82，误报就调高，漏报就调低
+  # consecutive : 连续命中多少帧才算数（防特效闪烁误报）
+  # cooldown    : 触发后多少秒内不再重复播报
+  # release_frames: 连续多少帧没命中才重新武装（防止图标消失又出现时重复播报）
+  # say         : 播报内容，留空则用 name
+  - name: ult_ready
+    template: templates/ult_ready.png
+    threshold: 0.82
+    consecutive: 3
+    cooldown: 5.0
+    release_frames: 5
+    say: "大招好了"

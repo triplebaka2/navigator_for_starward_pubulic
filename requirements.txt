@@ -1,0 +1,23 @@
+# 第一阶段依赖（MVP 只需要这些）
+opencv-python>=4.9
+numpy>=1.26
+mss>=9.0
+windows-capture>=2.0.1,<3.0
+PyYAML>=6.0
+pyttsx3>=2.90
+psutil>=6.0
+
+# 第三阶段（YOLO）的依赖先不装，确认模板匹配不够用时再走这步：
+# ultralytics>=8.2
+# 读血条上方的生命值数字（自己/队友）用的轻量 OCR
+rapidocr-onnxruntime>=1.3
+
+# CutIn 叠加层：解码 GIF/APNG/PNG 序列（带透明通道）
+Pillow>=10.0
+
+# 可选：只有想直接吃 B 站/YouTube 链接时才需要
+# 默认 pip 源没有 yt-dlp，装的时候加 -i https://pypi.org/simple
+# yt-dlp>=2024.10
+# imageio-ffmpeg>=0.5   （自带 ffmpeg，用于按秒切片；不装就只能整段下载）
+
+# 打包 exe（可选）：python -m pip install pyinstaller

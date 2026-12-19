@@ -1,0 +1,13 @@
+# Optional experimental GPU dependencies; do not install them into the default
+# CPU runtime while evaluating the GPU-resident capture path.
+# PyOpenCL imports the native WGC D3D11 texture via cl_nv_d3d11_sharing and runs
+# threshold/morphology. GPU connected-components are an opt-in probe; CPU remains
+# the default baseline. DirectML executes RapidOCR's recognition ONNX model.
+# OCR preprocessing and event recognition are not yet an end-to-end GPU chain.
+# Use an isolated venv and install base requirements plus this file there.
+# Build a DirectML-enabled full app with `python tools/build_exe.py --root --gpu`;
+# the build refuses to proceed unless DmlExecutionProvider is available. The
+# optional WGC probe additionally needs native/wgc_gpu_capture.cpp compiled and
+# tools/gpu_enemy_hp_probe.py run with --native-dll.
+onnxruntime-directml>=1.18
+pyopencl>=2024.1

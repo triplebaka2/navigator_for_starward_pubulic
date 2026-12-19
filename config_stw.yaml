@@ -1,0 +1,27 @@
+# 星之翼 1280x720 窗口预设（实机窗口就是 1280x720）
+reference_size: [1280, 720]
+
+capture:
+  mode: window
+  window_title: "星之翼"
+  monitor: 1
+  # 采集上限，60 足够；识别跟不上时降低这里没有意义，降 ROI 才有意义
+  target_fps: 60
+  # 客户区 1280x720：大招圆盘圆心约 (1006, 630)
+  roi: [946, 582, 120, 96]
+  # wgc=Windows Graphics Capture 窗口采集；printwindow=同步请求游戏重绘；mss=抓无遮挡屏幕区域
+  backend: wgc
+
+detector:
+  scales: [0.96, 1.0, 1.04]
+  grayscale: true
+  downscale: 1.0
+
+targets:
+  - name: ult_icon
+    template: templates/stw_ult_ready.png
+    threshold: 0.80
+    consecutive: 3
+    cooldown: 8.0
+    release_frames: 8
+    say: "大招"

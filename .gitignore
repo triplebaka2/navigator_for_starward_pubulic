@@ -1,0 +1,48 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyd
+.venv/
+venv/
+
+# Build outputs and installed applications
+build/
+dist/
+_internal/
+release/
+releases/
+*.exe
+*.dll
+*.spec
+
+# Large models, game assets, user data and generated captures
+models/
+assets/
+data/
+cache/
+artifacts/
+.screenshots/
+logs/
+*.onnx
+*.pt
+*.pth
+*.engine
+*.pck
+*.rar
+*.zip
+download.jpg
+opencode会话
+docs/worklog/history/
+解包文件/
+EXVSIB_Mod_Manager/
+
+# Local deployment backups and logs
+.部署备份/
+.部署备份*/
+*.log
+
+# OS/editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
