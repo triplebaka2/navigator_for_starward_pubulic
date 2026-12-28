@@ -82,6 +82,66 @@ def _part_holes(image: np.ndarray) -> list[tuple[int, int, int, int]]:
     return sorted(result, key=lambda box: box[2] * box[3], reverse=True)
 
 
+def _overlapping_holes(image: np.ndarray, holes: list[tuple[int, int, int, int]],
+                       sizes: set[tuple[int, int]]) -> list[tuple[int, int, int, int]]:
+    """用同组差分尺寸拆重叠眼嘴孔；只接受唯一且精确覆盖透明区域的解。"""
+    result = list(holes)
+    for hx, hy, w, h in holes:
+        if (w, h) in sizes:
+            continue
+        mask = image[hy:hy + h, hx:hx + w, 3] <= 8
+        # 矩形并集的边界变化提供候选锚点，不遍历整张底图。
+        ys = np.flatnonzero(np.any(mask[1:] != mask[:-1], axis=1)) + 1
+        xs = np.flatnonzero(np.any(mask[:, 1:] != mask[:, :-1], axis=0)) + 1
+        if len(xs) > 8 or len(ys) > 8:
+            continue
+        xedges, yedges = {0, w, *map(int, xs)}, {0, h, *map(int, ys)}
+        integral = np.pad(mask.astype(np.int64), ((1, 0), (1, 0))).cumsum(0).cumsum(1)
+        rectangles = []
+        for pw, ph in sorted(sizes):
+            if pw > w or ph > h or pw * ph < MIN_HOLE:
+                continue
+            for x in xedges | {edge - pw for edge in xedges}:
+                for y in yedges | {edge - ph for edge in yedges}:
+                    if not (0 <= x <= w - pw and 0 <= y <= h - ph):
+                        continue
+                    area = integral[y + ph, x + pw] - integral[y, x + pw] - integral[y + ph, x] + integral[y, x]
+                    if area == pw * ph:
+                        rectangles.append((x, y, pw, ph))
+        solutions = set()
+        transparent = int(mask.sum())
+        for i, a in enumerate(rectangles):
+            x, y, aw, ah = a
+            for b in rectangles[i + 1:]:
+                bx, by, bw, bh = b
+                if (aw, ah) == (bw, bh):
+                    continue
+                overlap = max(0, min(x + aw, bx + bw) - max(x, bx)) * max(0, min(y + ah, by + bh) - max(y, by))
+                if aw * ah + bw * bh - overlap == transparent:
+                    solutions.add(tuple(sorted((a, b))))
+        # 有些原生素材在重叠带里保留一侧底图像素，孔并非两矩形完整并集。
+        # 仍要求上段眼孔、下段嘴孔和尺寸边界全部精确吻合，不能用最近尺寸猜位置。
+        for ew, eh in sizes:
+            for mw, mh in sizes:
+                my = h - mh
+                if ew != w or not (ew > mw and 0 < my < eh < h and my >= eh / 2):
+                    continue
+                bottom = np.flatnonzero(mask[-1])
+                if len(bottom) != mw or bottom[-1] - bottom[0] + 1 != mw:
+                    continue
+                mx = int(bottom[0])
+                expected = np.zeros_like(mask)
+                expected[:eh, :ew] = True
+                expected[my:, mx:mx + mw] = True
+                if (np.all(mask[:my]) and np.array_equal(mask[eh:], expected[eh:]) and
+                        np.all(mask[my:, mx:mx + mw]) and not np.any(mask & ~expected)):
+                    solutions.add(tuple(sorted(((0, 0, ew, eh), (mx, my, mw, mh)))))
+        if len(solutions) == 1:
+            result.remove((hx, hy, w, h))
+            result.extend((hx + x, hy + y, pw, ph) for x, y, pw, ph in next(iter(solutions)))
+    return sorted(result, key=lambda box: box[2] * box[3], reverse=True)
+
+
 class PngCatalog:
     def __init__(self, folder: Path, *, list_files: bool = True):
         self.folder = folder.resolve()
@@ -223,6 +283,7 @@ class PoseMap:
     layers: dict[str, Layer] = field(default_factory=dict)
     extra_eyes: tuple[Layer, ...] = ()
     extra_mouths: tuple[Layer, ...] = ()
+    head_crop: tuple[int, int, int, int] | None = None
 
     def files(self) -> set[str]:
         return {self.body, *(p.file for p in (*self.layers.values(), *self.extra_eyes, *self.extra_mouths))}
@@ -269,8 +330,15 @@ def decode_layout(value: dict) -> Layout:
             extras = [row.get(key, ()) for key in ("extra_eyes", "extra_mouths")]
             if any(not isinstance(items, (list, tuple)) or len(items) > 128 for items in extras):
                 raise ValueError("额外图层太多或格式无效。")
+            head_crop = row.get("head_crop")
+            if head_crop is not None:
+                if (not isinstance(head_crop, (list, tuple)) or len(head_crop) != 4 or
+                        any(type(value) is not int for value in head_crop) or
+                        not (0 <= head_crop[0] < head_crop[2] and 0 <= head_crop[1] < head_crop[3])):
+                    raise ValueError("头像分姿势裁区须是有效的左上、右下整数坐标。")
             result[name] = PoseMap(row["body"], {key: Layer(**data) for key, data in layers.items()},
-                                   *(tuple(Layer(**data) for data in items) for items in extras))
+                                   *(tuple(Layer(**data) for data in items) for items in extras),
+                                   head_crop=None if head_crop is None else tuple(head_crop))
         except (TypeError, ValueError) as exc:
             raise ValueError(f"姿势 {name}：{exc}") from exc
     if len(set().union(*(p.files() for p in result.values()))) > MAX_FILES:
@@ -324,6 +392,11 @@ class MappedPose:
 
     def _head_box(self) -> tuple[int, int, int, int]:
         w, h = self.size
+        if self.pose.head_crop is not None:
+            l, t, r, b = self.pose.head_crop
+            if r > w or b > h:
+                raise ValueError("头像分姿势裁区超出底图范围。")
+            return l, t, r, b
 
         def visible(layer: Layer):
             pw, ph = self.catalog.size(layer.file)
@@ -391,8 +464,11 @@ def _numbered_suggestions(catalog: PngCatalog, sizes: dict[str, tuple[int, int]]
         body = sequence[start][1]
         holes = catalog.holes(body)
         parts = [name for _, name in sequence[start + 1:end]]
+        part_sizes = {sizes[name] for name in parts}
+        with catalog.rgba(body) as image:
+            holes = _overlapping_holes(np.asarray(image), holes, part_sizes)
         # 只使用同组差分实际具备的尺寸；服装透明孔不必恰好只有零个。
-        matches = {size: [box for box in holes if box[2:] == size] for size in {sizes[name] for name in parts}}
+        matches = {size: [box for box in holes if box[2:] == size] for size in part_sizes}
         matched = [boxes[0] for boxes in matches.values() if len(boxes) == 1]
         if len(matched) != 2:
             continue
@@ -457,7 +533,14 @@ def suggest_layout(catalog: PngCatalog) -> tuple[Layout, str]:
         return legacy, f"已识别 {len(legacy)} 个原有分层姿势；请核对眼嘴状态后确认。"
     numbered = _numbered_suggestions(catalog, sizes)
     if numbered:
-        return numbered, f"按纹理编号和透明洞建议 {len(numbered)} 个姿势；请逐组核对睁闭眼与开合嘴。"
+        largest = max(w * h for name, (w, h) in sizes.items() if _TEX.fullmatch(name))
+        skipped = [name for name, (w, h) in sizes.items()
+                   if _TEX.fullmatch(name) and w * h == largest and
+                   name not in {pose.body for pose in numbered.values()}]
+        note = f"按纹理编号和透明洞建议 {len(numbered)} 个姿势；请逐组核对睁闭眼与开合嘴。"
+        if skipped:
+            note += " 未能可靠配对的底图（需手动确认）：" + "、".join(skipped)
+        return numbered, note
 
     matches = {slot: [] for slot in _HINTS}
     for name in sizes:

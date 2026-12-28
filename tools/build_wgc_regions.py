@@ -19,7 +19,7 @@ def build(folder):
                       'cl /nologo /O2 /std:c++20 /EHsc /MT /LD /utf-8 wgc_regions.cpp '
                       '/link /OUT:wgc_regions.dll windowsapp.lib d3d11.lib user32.lib\n', encoding='mbcs')
     (folder / source.name).write_bytes(source.read_bytes())
-    subprocess.run(['cmd.exe', '/d', '/c', script.name], cwd=folder, check=True)
+    subprocess.run(['cmd.exe', '/d', '/c', '.\\' + script.name], cwd=folder, check=True)
     return folder / 'wgc_regions.dll'
 
 

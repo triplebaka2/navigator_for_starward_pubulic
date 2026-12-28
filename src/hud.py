@@ -54,7 +54,8 @@ def hp_rects(w: int, h: int) -> dict[str, tuple[int, int, int, int]]:
 
 
 def mate_awaken_fill_ratio(full: np.ndarray,
-                           backend: RecognitionBackend | None = None) -> float | None:
+                           backend: RecognitionBackend | None = None,
+                           hsv: np.ndarray | None = None) -> float | None:
     """Return the longest contiguous yellow fill as a fraction of the meter.
 
     ``None`` means the local meter frame is not readable; a visible frame with
@@ -78,7 +79,8 @@ def mate_awaken_fill_ratio(full: np.ndarray,
     if float((gray[-1] >= 110).mean()) < 0.70:
         return None
 
-    hsv = backend.cvt_color(roi, cv2.COLOR_BGR2HSV)
+    hsv = (backend.cvt_color(roi, cv2.COLOR_BGR2HSV)
+           if hsv is None else hsv[y:y1, x:x1])
     yellow = backend.in_range(hsv, (12, 55, 100), (42, 255, 255))[1:-2, :]
     columns = (yellow > 0).sum(axis=0) >= 2
     padded = np.pad(columns.astype(np.int8), (1, 1))
@@ -478,6 +480,20 @@ def _plausible_team_row(rect, w: int, h: int) -> bool:
     return own
 
 
+def _complete_team_row(mask: np.ndarray, rect, scale: float) -> bool:
+    """Reserve the fast path for six intact, similarly sized cells/slots."""
+    x, y, width, height = rect
+    row = mask[y + height // 2, x:x + width] > 0
+    edges = np.flatnonzero(np.diff(np.r_[0, row.astype(np.int8), 0]))
+    # Count actual foreground runs, including short extra fragments. Ignoring
+    # those fragments lets the derived enemy rectangle grow beyond six cells.
+    if len(edges) != 2 * ROWS:
+        return False
+    cells = edges[1::2] - edges[::2]
+    return bool(np.min(cells) >= 25 * scale and np.max(cells) <= 70 * scale and
+                np.max(cells) - np.min(cells) <= .15 * np.median(cells))
+
+
 def find_team_rows(full: np.ndarray, hsv: np.ndarray | None = None,
                    masks: dict[str, np.ndarray] | None = None,
                    regions=None, backend: RecognitionBackend | None = None) -> dict[str, tuple[int, int, int, int]]:
@@ -495,12 +511,45 @@ def find_team_rows(full: np.ndarray, hsv: np.ndarray | None = None,
     masks = _color_masks(full, hsv, backend=backend) if masks is None else masks
     search_regions = [(0, 0, w, h)] if regions is None else scaled_regions(regions, w, h)
     candidates: dict[str, list] = {"team": [], "enemy": []}
+    merged_by_side: dict[str, list] = {"team": [], "enemy": []}
+    merged_by_region: dict[str, list] = {"team": [], "enemy": []}
     for side, mask in masks.items():
-        seen = set()
         for x, y, rw, rh in search_regions:
             sub = mask[y:y + rh, x:x + rw]
             local = [((bx + x), (by + y), bw, bh)
                      for bx, by, bw, bh in _merged_bars(sub, s, w, backend)]
+            merged_by_region[side].append((local, x, y, rw, rh))
+            merged_by_side[side].extend(local)
+    merged_team = list(dict.fromkeys(merged_by_side["team"]))
+    merged_enemy = list(dict.fromkeys(merged_by_side["enemy"]))
+    if len(merged_team) == len(merged_enemy) == 1:
+        team_box, enemy_box = merged_team[0], merged_enemy[0]
+        if (_plausible_team_row(team_box, w, h) and
+                _plausible_team_row(enemy_box, w, h) and
+                team_box[1] >= 0.01 * h and enemy_box[1] >= 0.01 * h and
+                team_box[2] <= 0.35 * w and enemy_box[2] <= 0.35 * w and
+                team_box[3] <= 24 * s and enemy_box[3] <= 24 * s and
+                team_box[2] / max(1, team_box[3]) >= 16 and
+                enemy_box[2] / max(1, enemy_box[3]) >= 16 and
+                abs(team_box[0] - enemy_box[0]) <= 4 * s and
+                abs(team_box[0] + team_box[2] - enemy_box[0] - enemy_box[2]) <= 4 * s and
+                _complete_team_row(masks["team"], team_box, s) and
+                _complete_team_row(masks["enemy"], enemy_box, s) and
+                _row_pair_cost(team_box, enemy_box, s, w, h) is not None):
+            # Unique full bars form a valid pair, so the per-cell fallback is
+            # unnecessary. Keep it for occlusion, missing sides and ambiguity.
+            out = {"team": team_box, "enemy": enemy_box}
+            derived = _derive_enemy_row(team_box, masks["enemy"], s, w, h)
+            if derived is not None:
+                out["enemy"] = derived
+            return {side: rect for side, rect in out.items()
+                    if _plausible_team_row(rect, w, h)}
+
+    for side, mask in masks.items():
+        seen = set(candidates[side])
+        for merged, x, y, rw, rh in merged_by_region[side]:
+            sub = mask[y:y + rh, x:x + rw]
+            local = list(merged)
             for run in _cell_runs(_bar_cells(sub, s, backend), s):
                 run = [(x + bx, y + by, bw, bh) for bx, by, bw, bh in run]
                 for cand in _full_row_boxes(run, hsv, s, w):
@@ -517,7 +566,6 @@ def find_team_rows(full: np.ndarray, hsv: np.ndarray | None = None,
                 if box not in seen:
                     seen.add(box)
                     candidates[side].append(box)
-
     out: dict[str, tuple[int, int, int, int]] = {}
     best = None
     for team_box in candidates["team"]:
@@ -691,9 +739,9 @@ class HPBars:
                    ((peak - neighbor) >= self.LINE_MIN_CONTRAST))
         return float(visible.mean()) >= self.LINE_MIN_FRACTION
 
-    def _fill_width(self, crop: np.ndarray) -> int:
+    def _fill_width(self, crop: np.ndarray, hsv: np.ndarray | None = None) -> int:
         """ROI 内最长连续填充段宽度（白条或低血红条）。"""
-        hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+        hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV) if hsv is None else hsv
         # S<=42 兼容暖色场景/压缩把白条染黄的情况；觉醒槽不在 ROI 内，
         # 不再需要单独排除。
         white = cv2.inRange(hsv, (0, 0, 235), (180, self.WHITE_MAX_SAT, 255))
@@ -707,7 +755,7 @@ class HPBars:
         ends = np.flatnonzero(edges == -1)
         return max((int(end - start) for start, end in zip(starts, ends)), default=0)
 
-    def read(self, full: np.ndarray) -> dict[str, HpBar] | None:
+    def read(self, full: np.ndarray, hsv: np.ndarray | None = None) -> dict[str, HpBar] | None:
         """固定 ROI 返回 {"self": HpBar, "mate": HpBar}；不可读/无填充的侧不输出。"""
         if full is None or full.ndim != 3 or full.shape[2] < 3:
             return None
@@ -724,7 +772,9 @@ class HPBars:
             if not self._frame_line_visible(full, x0, x1, line_y):
                 continue
             width = x1 - x0
-            filled = self._fill_width(full[y0:y1, x0:x1])
+            crop = full[y0:y1, x0:x1]
+            hsv_crop = None if hsv is None else hsv[y0:y1, x0:x1]
+            filled = self._fill_width(crop, hsv_crop)
             if filled < max(2, int(round(self.MIN_FILL_FRACTION * width))):
                 continue
             rect = (x0, y0, width, y1 - y0)
@@ -814,6 +864,100 @@ def find_gauge(full: np.ndarray, hsv: np.ndarray | None = None,
     return (x0, y0, x1 - x0, y1 - y0)
 
 
+def _edge_components(mask: np.ndarray, margin: float, min_area: float,
+                     min_side: float, backend: RecognitionBackend) -> list:
+    """Extract complete 8-connected components that can meet an edge gate.
+
+    Only seed discovery is restricted to the edge strips. Flood fill remains
+    unrestricted so effects connected to the centre retain their full shape.
+    Dense edge noise falls back to the original labeling implementation.
+    """
+    h, w = mask.shape
+    depth = int(margin) + 1
+
+    def full_search():
+        count, labels, stats, _ = backend.connected_components(mask, 8)
+        out = []
+        eligible = ((stats[:, 4] >= min_area) & (stats[:, 2] >= min_side) &
+                    (stats[:, 3] >= min_side) &
+                    (np.minimum.reduce((stats[:, 0], stats[:, 1],
+                                        w - stats[:, 0] - stats[:, 2],
+                                        h - stats[:, 1] - stats[:, 3])) <= margin))
+        eligible[0] = False
+        for label in np.flatnonzero(eligible):
+            x, y, bw, bh, area = map(int, stats[label])
+            out.append((x, y, bw, bh, area,
+                        (labels[y:y + bh, x:x + bw] == label).astype(np.uint8)))
+        return out
+
+    if 2 * depth >= min(h, w):
+        return full_search()
+    # RETR_LIST includes islands inside holes as well as external contours.
+    # A single contour seed suffices even when a component has many pixels.
+    seeds = []
+    strips = ((0, 0, w, depth), (0, h - depth, w, depth),
+              (0, depth, depth, h - 2 * depth),
+              (w - depth, depth, depth, h - 2 * depth))
+    for ox, oy, sw, sh in strips:
+        contours, _ = cv2.findContours(mask[oy:oy + sh, ox:ox + sw],
+                                      cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+        if len(seeds) + len(contours) > 128:
+            return full_search()
+        seeds.extend((int(c[0, 0, 0]) + ox, int(c[0, 0, 1]) + oy)
+                     for c in contours)
+    if not seeds:
+        return []
+    # Normalize all nonzero values, matching connectedComponents semantics.
+    work = cv2.compare(mask, 0, cv2.CMP_NE)
+    flood_mask = np.zeros((h + 2, w + 2), np.uint8)
+    out = []
+    for x, y in sorted(set(seeds), key=lambda p: (p[1], p[0])):
+        if not work[y, x]:
+            continue
+        area, _, _, (bx, by, bw, bh) = cv2.floodFill(
+            work, flood_mask, (x, y), 0, flags=8 | (1 << 8))
+        component = flood_mask[by + 1:by + bh + 1, bx + 1:bx + bw + 1]
+        if area >= min_area and min(bw, bh) >= min_side:
+            out.append((bx, by, bw, bh, area, component.copy()))
+        component[:] = 0
+    return out
+
+
+def _red_fragment_pairs(components, w, h, margin, scale):
+    """Join adjacent halves before applying the whole-chevron size tests."""
+    groups = [[] for _ in range(4)]
+    for part in components:
+        x, y, bw, bh = part[:4]
+        distances = (y, h - y - bh, x, w - x - bw)
+        edge = distances.index(min(distances))
+        if distances[edge] > margin:
+            continue
+        # Only reconstruct plausible fragments. Existing whole-arrow detections
+        # are retained separately and merged by the final same-edge pass.
+        if edge < 2 and .06 * w <= bw <= .32 * w and bh <= .22 * h:
+            groups[edge].append(part)
+        elif edge >= 2 and .09 * h <= bh <= .53 * h and bw <= .12 * w:
+            groups[edge].append(part)
+    for edge, parts in enumerate(groups):
+        axis = 0 if edge < 2 else 1
+        other = 1 - axis
+        parts.sort(key=lambda p: p[axis])
+        for a, b in zip(parts, parts[1:]):
+            gap = b[axis] - a[axis] - a[axis + 2]
+            if not 0 <= gap <= 12 * scale:
+                continue
+            if abs(a[other] - b[other]) > 15 * scale or abs(
+                    a[other] + a[other + 2] - b[other] - b[other + 2]) > 15 * scale:
+                continue
+            x, y = min(a[0], b[0]), min(a[1], b[1])
+            bw = max(a[0] + a[2], b[0] + b[2]) - x
+            bh = max(a[1] + a[3], b[1] + b[3]) - y
+            comp = np.zeros((bh, bw), np.uint8)
+            for px, py, pw, ph, _, pixels in (a, b):
+                comp[py-y:py-y+ph, px-x:px-x+pw] = pixels
+            yield x, y, bw, bh, a[4] + b[4], comp
+
+
 def find_edge_arrows(full: np.ndarray, hsv: np.ndarray | None = None,
                      red_mask: np.ndarray | None = None,
                      backend: RecognitionBackend | None = None) -> list[tuple[int, int, int, int, str]]:
@@ -823,7 +967,7 @@ def find_edge_arrows(full: np.ndarray, hsv: np.ndarray | None = None,
     （1280x720 基准）。旧实现先按每条边裁窄带再做连通域，顶部箭头会被截成
     约 205x32、左侧箭头截成约 61x347，导致大箭头被尺寸/长宽比限制拒绝。
 
-    因此改为整帧红色连通域：用完整框判断是否靠近某条边、横向/纵向比例、
+    从边缘种子提取完整红色连通域，用完整框判断是否靠近某条边、横向/纵向比例、
     填充率与凸包填充率，过滤实心色块、细光带和边缘闪屏；同一边被 HUD
     挡开的多段箭头在结果里合并成一个框。
     """
@@ -855,11 +999,10 @@ def find_edge_arrows(full: np.ndarray, hsv: np.ndarray | None = None,
     v_min_w, v_max_w = 0.025 * w, 0.12 * w
     v_min_h, v_max_h = 0.27 * h, 0.62 * h
     boxes: list[tuple[int, int, int, int, str]] = []
-    n, labels, stats, _ = backend.connected_components(red, 8)
-    for i in range(1, n):
-        bx, by, bw, bh, area = [int(v) for v in stats[i]]
-        if area < min_area or bw < min_side or bh < min_side:
-            continue
+    components = _edge_components(red, edge_margin, min_area, min_side, backend)
+    if len(components) > 1:
+        components += list(_red_fragment_pairs(components, w, h, edge_margin, s))
+    for bx, by, bw, bh, area, comp in components:
         fill = area / float(max(1, bw * bh))
         if not (0.10 <= fill <= 0.60):
             continue
@@ -887,11 +1030,10 @@ def find_edge_arrows(full: np.ndarray, hsv: np.ndarray | None = None,
         edge = min(candidates)[1]
 
         # 空心 V/人字形内部镂空，填充率低且凸包填充率低于实心块。
-        comp = (labels[by:by + bh, bx:bx + bw] == i).astype(np.uint8)
         contours, _ = cv2.findContours(comp, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         if not contours:
             continue
-        contour = max(contours, key=cv2.contourArea)
+        contour = contours[0] if len(contours) == 1 else np.vstack(contours)
         hull_area = cv2.contourArea(cv2.convexHull(contour))
         if hull_area <= 0:
             continue
@@ -933,7 +1075,7 @@ def find_yellow_arrows(full: np.ndarray, hsv: np.ndarray | None = None,
 
     实机截图和录像中的黄箭头与红箭头一样是空心 V/人字形：顶部/底部约
     304x100，左/右约 98x304（1280x720 基准）。旧实现只扫顶部中央窄带，
-    左右两侧完全漏检。现改为整帧黄色连通域：先按贴边收集碎片并合并同一
+    左右两侧完全漏检。现从边缘种子提取完整黄色连通域，按贴边收集碎片并合并同一
     边的多段（技能栏常把侧边箭头挡成数段），再用完整框判断横向/纵向尺寸、
     长宽比、居中范围、填充率与凸包填充率，排除左侧连击特效、右侧技能/
     角色光效、结算横幅与实心色块。色相上限收到 35，避免结算横幅偏绿的
@@ -956,12 +1098,9 @@ def find_yellow_arrows(full: np.ndarray, hsv: np.ndarray | None = None,
     min_side = 20 * s
     min_area = 500 * sx * sy
     edge_margin = max(18 * s, 0.07 * min(w, h))
-    n, labels, stats, _ = backend.connected_components(yellow, 8)
+    components = _edge_components(yellow, edge_margin, min_area, min_side, backend)
     raw: list[tuple[int, int, int, int, str, int]] = []
-    for i in range(1, n):
-        bx, by, bw, bh, area = [int(v) for v in stats[i]]
-        if area < min_area or bw < min_side or bh < min_side:
-            continue
+    for i, (bx, by, bw, bh, area, _comp) in enumerate(components):
         top_d, bottom_d = by, h - (by + bh)
         left_d, right_d = bx, w - (bx + bw)
         near: list[tuple[float, str]] = []
@@ -980,7 +1119,7 @@ def find_yellow_arrows(full: np.ndarray, hsv: np.ndarray | None = None,
         if edge in ("top", "bottom"):
             if bw > 0.36 * w or bh > 0.22 * h:
                 continue
-        elif bw > 0.14 * w or bh > 0.56 * h:
+        elif bw > 0.14 * w or bh > 0.62 * h:
             continue
         raw.append((bx, by, bw, bh, edge, i))
 
@@ -1018,7 +1157,7 @@ def find_yellow_arrows(full: np.ndarray, hsv: np.ndarray | None = None,
                 if not (0.30 * w <= bx + bw / 2 <= 0.70 * w):
                     continue
             else:
-                if not (0.05 * w <= bw <= 0.13 * w and 0.26 * h <= bh <= 0.50 * h):
+                if not (0.05 * w <= bw <= 0.13 * w and 0.26 * h <= bh <= 0.62 * h):
                     continue
                 if not (1.9 <= bh / max(1, bw) <= 4.5):
                     continue
@@ -1026,9 +1165,8 @@ def find_yellow_arrows(full: np.ndarray, hsv: np.ndarray | None = None,
                     continue
             comp = np.zeros((bh, bw), np.uint8)
             for label in ids:
-                rx, ry, rw, rh, _area = [int(v) for v in stats[label]]
-                comp[ry - by:ry - by + rh, rx - bx:rx - bx + rw] |= (
-                    labels[ry:ry + rh, rx:rx + rw] == label).astype(np.uint8)
+                rx, ry, rw, rh, _area, pixels = components[label]
+                comp[ry - by:ry - by + rh, rx - bx:rx - bx + rw] |= pixels
             area = int(comp.sum())
             fill = area / float(max(1, bw * bh))
             if not (0.15 <= fill <= 0.50):

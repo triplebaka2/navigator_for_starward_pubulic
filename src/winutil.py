@@ -27,7 +27,7 @@ _SKIP_CLASSES = {
 }
 
 # 本工具自己的窗口标题里也带“星之翼”，按标题找游戏时必须跳过
-_SKIP_TITLE_PARTS = ("视觉辅助", "星之翼辅助")
+_SKIP_TITLE_PARTS = ("视觉辅助", "领航员")
 
 
 @dataclass(frozen=True)

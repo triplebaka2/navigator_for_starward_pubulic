@@ -25,7 +25,7 @@ MVP_REGIONS = ((0, 358, 461, 282), (260, 145, 390, 465), (620, 585, 560, 115))
 ROSTER_REGIONS = ((0, 220, 330, 440), (980, 220, 300, 480),
                   (200, 20, 400, 690), (840, 20, 400, 690))
 ARROW_REGIONS = ((0, 0, 1280, 160), (0, 0, 200, 720),
-                 (1080, 0, 200, 720), (0, 600, 1280, 120))
+                 (1080, 0, 200, 720), (0, 560, 1280, 160))
 KNOCKDOWN_EVENTS = ("self_down", "mate_down", "self_awaken_down", "mate_awaken_down")
 
 
@@ -164,7 +164,8 @@ class RecognitionPlan:
         if enabled("self_awaken_down"):
             model["self_ult_zero"] = GAUGE_REGION
         return cls(awaken, results, mvp, arrows, gauge, knockdowns,
-                   enemy_hp and (enabled("hp_low_enemy") or (lock_switch and enabled("lock_switch"))),
+                   enemy_hp and (enabled("hp_low_enemy") or
+                                 (lock_switch and events.get("lock_switch", False))),
                    tuple(side for side in ("self", "mate") if enabled("hp_low_" + side)), model)
 
     def capture_regions(self, gauge_roi=(), *, scene=True, roster=False, hud=True):

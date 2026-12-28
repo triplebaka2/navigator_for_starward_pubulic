@@ -29,6 +29,9 @@ _YELLOW_LO = (18, 110, 150)
 _YELLOW_HI = (40, 255, 255)
 Box = tuple[int, int, int, int]
 _AWAKEN_TYPES = ("BALANCE", "FIGHTING", "SHOOTING", "DEFENSE", "MOTION", "COVERING")
+# The real enemy banner sample reads SHOOTTNG after deskewing.
+_AWAKEN_TYPE_ALIASES = ("SHOOTTNG",)
+_AWAKEN_MIN_SCORE = 0.65
 _AWAKEN_ROLES = {"mate": ("PARTNER", "ARTNER", "TNER"), "enemy": ("ENEMY", "NEMY")}
 
 
@@ -449,19 +452,31 @@ class SceneDetector:
     def _awaken_mark(self, f: np.ndarray) -> tuple[str | None, float, Box | None]:
         hits = self._banner_hits(f)
         role_hits = {role: [] for role in _AWAKEN_ROLES}
+        type_scores = []
         for text, score, points in hits:
+            if not np.isfinite(score) or score < _AWAKEN_MIN_SCORE:
+                continue
             normalized = "".join(char for char in text.upper() if char.isalnum())
+            if any(word in normalized for word in (*_AWAKEN_TYPES, *_AWAKEN_TYPE_ALIASES)):
+                type_scores.append(score)
+                # A single OCR hit cannot supply both required rows.
+                continue
             for role, words in _AWAKEN_ROLES.items():
                 if any(word in normalized for word in words):
                     role_hits[role].append((score, points))
+        # A role word alone can appear in ordinary combat HUD/background OCR.
+        # Require both text rows from the same sample before pausing combat reads.
+        if not type_scores:
+            return None, 0.0, None
+        type_score = max(type_scores)
         if role_hits["mate"] and role_hits["enemy"]:
             return None, max(score for role in role_hits.values() for score, _ in role), None
         if role_hits["mate"]:
             score, points = max(role_hits["mate"], key=lambda item: item[0])
-            return "mate", score, cv2.boundingRect(points)
+            return "mate", min(type_score, score), cv2.boundingRect(points)
         if role_hits["enemy"]:
             score, points = max(role_hits["enemy"], key=lambda item: item[0])
-            return "enemy", score, cv2.boundingRect(points)
+            return "enemy", min(type_score, score), cv2.boundingRect(points)
         return None, max((score for _, score, _ in hits), default=0.0), None
 
     def _engine(self):

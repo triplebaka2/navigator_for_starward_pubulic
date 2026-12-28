@@ -271,6 +271,7 @@ class _LayeredPlayer(threading.Thread):
         self._talk_clip: _Clip | None = None
         self._talk_until = 0.0
         self._lock = threading.Lock()
+        self._wake = threading.Event()
         self._blit_lock = threading.RLock()
         self._request = False
         self._hide_req = False
@@ -378,6 +379,7 @@ class _LayeredPlayer(threading.Thread):
 
     def set_drag_mode(self, enabled: bool) -> None:
         self._drag_enabled = bool(enabled)
+        self._wake.set()
 
     def _apply_drag_style(self) -> None:
         # Only the window thread touches the HWND. Callers may hold the Avatar
@@ -413,6 +415,7 @@ class _LayeredPlayer(threading.Thread):
             self._once_for = self.clip.total if seconds is None else seconds
             self._once_repeat = repeat
             self._origin = since
+            self._wake.set()
 
     def show(self, *, since: float | None = None) -> None:
         """显示并循环播放（常驻）。"""
@@ -421,6 +424,7 @@ class _LayeredPlayer(threading.Thread):
             self._hide_req = False
             self._request = True
             self._origin = since
+            self._wake.set()
 
     def hide(self) -> None:
         with self._lock:
@@ -428,6 +432,7 @@ class _LayeredPlayer(threading.Thread):
             self._request = False
             self._hide_req = True
             self._talk_until = 0.0
+            self._wake.set()
 
     def set_talk(self, seconds: float = 1.4, clip: _Clip | None = None) -> None:
         """切到指定说话动作（clip 为空就随机），播 seconds 秒后回待机。"""
@@ -439,12 +444,16 @@ class _LayeredPlayer(threading.Thread):
             if self._visible:
                 self._request = True  # 连续触发同一个片段也从 0 秒重播
 
+            self._wake.set()
+
     def clear_talk(self) -> None:
         with self._lock:
             self._talk_until = 0.0
+            self._wake.set()
 
     def stop(self) -> None:
         self._stop_flag = True
+        self._wake.set()
         if self.ident is not None:
             self.join(timeout=1.0)
 
@@ -455,6 +464,25 @@ class _LayeredPlayer(threading.Thread):
     def set_layout(self, scale: float, pos: tuple[float, float] | None) -> None:
         with self._lock:
             self.scale, self.pos = float(scale), pos
+            self._wake.set()
+
+    def _wait_interval(self, available: bool, visible: bool, once_for: float,
+                       talk_until: float, now: float) -> float:
+        interval = 0.2
+        if self._drag_enabled:
+            interval = 0.006
+        elif self._playing and available:
+            animated = not self._static_preview and self._active.n_frames > 1
+            bobbing = (not self._static_preview and not self.viewport.window_title
+                       and self.loop and visible and not isinstance(self.clip, FlowClip))
+            if animated or bobbing:
+                interval = 1 / 30
+        if self._playing:
+            if not visible:
+                interval = min(interval, max(0.001, self._started_at + once_for - now))
+            if self.talks and talk_until > now:
+                interval = min(interval, talk_until - now)
+        return interval
 
     def _refresh_layout(self) -> bool:
         rect = self.viewport.resolve()
@@ -619,6 +647,8 @@ class _LayeredPlayer(threading.Thread):
             return
         try:
             while not self._stop_flag:
+                # Clear before reading state so a concurrent update cannot be lost.
+                self._wake.clear()
                 self._apply_drag_style()
                 self._pump()
                 now = time.perf_counter()
@@ -667,11 +697,10 @@ class _LayeredPlayer(threading.Thread):
                             self._draw(index)
                             self._index = index
                         self._show()
-                    # Follow the original timeline while limiting local redraws.
-                    interval = 0.006 if self._drag_enabled else 1 / 30
-                    time.sleep(max(0.001, interval - (time.perf_counter() - now)))
-                else:
-                    time.sleep(0.02)
+                # Keep animation time absolute; idle waits only defer state polling.
+                interval = self._wait_interval(available, visible, once_for, talk_until, now)
+                if not self._stop_flag:
+                    self._wake.wait(max(0.001, interval - (time.perf_counter() - now)))
         except (OSError, ValueError) as exc:
             print(f"立绘帧不可用（{exc}）")
         finally:
@@ -1050,13 +1079,18 @@ class _Handler(BaseHTTPRequestHandler):
         pass
 
     def _send(self, code: int, body: bytes = b"", ctype: str = "text/plain; charset=utf-8") -> None:
-        self.send_response(code)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        if body:
-            self.wfile.write(body)
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            if body:
+                self.wfile.write(body)
+        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+            # Browser/OBS can close a frame request while the server is writing it.
+            # This is a normal client disconnect, not an avatar HTTP server failure.
+            return
 
     def _frame(self, clip: _Clip | FlowClip | RadioClip, path: str) -> None:
         try:

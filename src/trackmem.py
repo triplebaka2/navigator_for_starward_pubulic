@@ -93,6 +93,9 @@ class TrackMemory:
         now = time.perf_counter() if now is None else float(now)
         dt = max(1e-3, now - self._last_now) if self._last_now else 0.0
         self._last_now = now
+        # Expire before matching. Otherwise the first detection after a long
+        # pause refreshes an obsolete track before the old end-of-frame sweep.
+        self._tracks = [t for t in self._tracks if now - t.last_seen <= self.ttl]
 
         # 预测当前位置，快速移动时也能对上；间隔太久就只按原位找
         dt_pred = min(dt, 0.6)
@@ -164,13 +167,8 @@ class TrackMemory:
             self._next_id += 1
             self._tracks.append(t)
 
-        # 到期的轨迹丢掉；未匹配的保留 ttl 秒，供短暂遮挡后接回
-        alive: list[Track] = []
+        # 短暂遮挡的轨迹保留到下一次更新。
         for t in self._tracks:
-            if t.last_seen < now - self.ttl and now - t.last_seen > 0:
-                continue
             if t.last_seen < now - 1e-6:
                 t.misses += 1
-            alive.append(t)
-        self._tracks = alive
-        return self._tracks
+        return list(self._tracks)

@@ -247,6 +247,7 @@ class OcrReuse:
         self.entries = {}
         self.scope = None
         self.now = None
+        self.last_reused = False
 
     def begin(self, scope, now):
         if scope != self.scope or self.now is None or now < self.now:
@@ -261,6 +262,7 @@ class OcrReuse:
                 del self.entries[key]
 
     def read(self, key, crop, recognize):
+        self.last_reused = False
         if self.now is None:
             return recognize(crop)
         previous = self.entries.pop(key, None)
@@ -268,6 +270,7 @@ class OcrReuse:
             stamp, image, result = previous
             if self.now - stamp < self.max_age and np.array_equal(image, crop):
                 self.entries[key] = previous
+                self.last_reused = True
                 return result
         result = recognize(crop)
         if result is not None and crop.nbytes <= self.max_bytes:
@@ -334,10 +337,12 @@ def _parse_hp(text: str) -> tuple[int, int] | None:
 
 
 class EnemyHpReader:
-    """读敌人头顶的「当前/最大」血量数字，返回 (框, 当前, 最大, 置信度)。
+    """读敌人头顶的「当前/最大」血量数字与下方血条红色填充比例。
 
-    只在画面中上部找白色数字串，排除底部自己/队友血条区域；
-    先做连通域粗筛，再对少量候选做纯识别，避免整帧 OCR 太慢。
+    返回候选框、当前/最大值、OCR置信度、判定比例和双比例诊断元数据。
+    比例优先取数字框正下方血条的红色填充比例；只有没有可测红条时才回退到 OCR 比例。
+    只在画面中上部找白色数字串，排除底部自己/队友血条区域；先做连通域
+    粗筛，再对少量候选做纯识别，避免整帧 OCR 太慢。
     """
 
     def __init__(self, engine=None, *, backend: str = "cpu", work_stats=None) -> None:
@@ -358,6 +363,10 @@ class EnemyHpReader:
         self.backend_device = "CPU"
         self.hybrid_search = None
         self.reuse = OcrReuse()
+        self.fallback_ocr_interval = 1.0
+        self._fallback_attempts = []
+        self._fallback_scope = None
+        self._fallback_at = float("-inf")
         self._prefetched = None
         if self.cv_backend == "opencl":
             self.backend_device = self._enable_opencl()
@@ -383,7 +392,10 @@ class EnemyHpReader:
         return records
 
     def filtered_candidates(self, full):
-        return [box for box, red in self._hybrid_records(full) if red]
+        records = self._hybrid_records(full)
+        # An abnormal second target must still get rate-limited verification.
+        return ([box for box, red in records if red] +
+                [box for box, red in records if not red])
 
     @staticmethod
     def _enable_opencl() -> str:
@@ -507,7 +519,9 @@ class EnemyHpReader:
         self.last_candidates = len(out)
         return out[:12]
 
-    def read(self, full: np.ndarray) -> list[tuple[tuple[int, int, int, int], int, int, float]]:
+    def read(self, full: np.ndarray
+             ) -> list[tuple[tuple[int, int, int, int], int | None, int | None,
+                             float, float | None, dict]]:
         if self.backend == 'hybrid':
             return self.read_boxes(full, self.filtered_candidates(full), red_checked=True)
         if self.work_stats is None:
@@ -517,25 +531,16 @@ class EnemyHpReader:
                                          self.candidates, full)
         return self.read_boxes(full, boxes)
 
-    def read_boxes(self, full: np.ndarray, boxes, *, red_checked=False
-                   ) -> list[tuple[tuple[int, int, int, int], int, int, float]]:
-        """Read current candidate boxes; every value still needs red-bar and OCR evidence."""
-        res: list[tuple[tuple[int, int, int, int], int, int, float]] = []
+    def read_boxes(self, full: np.ndarray, boxes, *, red_checked=False):
+        """Use normal red bars directly and rate-limit OCR of abnormal bars."""
+        scale = full.shape[1] / 1280.0
+        boxes = tuple(boxes)
+        results = []
         for box in boxes:
-            x, y, bw, bh = box
-            if not red_checked and not self._has_red_health_bar(full, box, self.cv):
-                continue
-            pad = max(2, int(round(2 * full.shape[1] / 1280.0)))
-            x0, y0 = max(0, x - pad), max(0, y - pad)
-            x1 = min(full.shape[1], x + bw + pad)
-            y1 = min(full.shape[0], y + bh + pad)
-            crop = full[y0:y1, x0:x1]
-            if crop.size == 0:
-                continue
-            result = self.reuse.read(box, crop, self._recognize_hp)
-            if result is not None:
-                res.append((box, *result))
-        return res
+            item = self._read_bar_or_ocr(full, box, 0, 0, scale, boxes)
+            if item is not None:
+                results.append(item)
+        return results
 
     def _recognize_hp(self, crop):
         big = self.cv.resize(crop, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
@@ -550,109 +555,211 @@ class EnemyHpReader:
                 return (*hp, float(out[0][1]))
         return None
 
-    def read_candidate_crops(self, candidates, *, frame_width: int = 1280
-                             ) -> list[tuple[tuple[int, int, int, int], int, int, float]]:
-        """OCR GPU-extracted candidate neighborhoods without a CPU full frame.
+    def _allow_fallback_ocr(self, box, scale):
+        now = self.reuse.now
+        if now is None:
+            now = time.perf_counter()
+        scope = self.reuse.scope
+        if scope != self._fallback_scope or now < self._fallback_at:
+            self._fallback_attempts.clear()
+        self._fallback_scope, self._fallback_at = scope, now
+        attempts = [(old, at) for old, at in self._fallback_attempts
+                    if 0 <= now - at < self.fallback_ocr_interval]
+        self._fallback_attempts = attempts
+        x, y, w, h = box
+        for (ox, oy, ow, oh), _at in attempts:
+            # Small box motion still belongs to the recent OCR attempt.
+            # Failed attempts are throttled as well.
+            if (abs((x + w / 2) - (ox + ow / 2)) <= max(12 * scale, w / 4)
+                    and abs((y + h / 2) - (oy + oh / 2)) <= 12 * scale):
+                return False
+        self._fallback_attempts.append((box, now))
+        self._fallback_attempts = self._fallback_attempts[-64:]
+        return True
 
-        Each input item is ``(box, crop_x, crop_y, crop_bgr)``; candidate
-        thresholding is expected to have happened before these small crops are
-        copied to host memory.
+    def _read_bar_or_ocr(self, region, box, crop_x, crop_y, scale, boxes):
+        bar_ratio, anomaly = self._health_bar_measurement(
+            region, box, crop_x, crop_y, scale, self.cv)
+        if anomaly is None:
+            anomaly = self._hp_text_anomaly(region, box, crop_x, crop_y, scale)
+        if anomaly is None and bar_ratio < .25:
+            # A name/effect above the real HP row can have a short red mark
+            # of its own. Verify only the ambiguous upper row, not its neighbour.
+            x, y, bw, _ = box
+            if any(12 * scale <= by - y <= 25 * scale
+                   and abs(bx + width - x - bw) <= 12 * scale
+                   for bx, by, width, _ in boxes):
+                anomaly = "adjacent_hp_row"
+        evidence = {"bar_ratio": bar_ratio, "bar_anomaly": anomaly,
+                    "bar_valid": anomaly is None, "ocr_ratio": None,
+                    "ocr_reused": False, "ocr_captured_at": None,
+                    "bar_only": anomaly is None,
+                    "ratio_source": "bar" if anomaly is None else "ocr"}
+        if anomaly is None:
+            # Absolute HP remains unknown. Never manufacture current/maximum
+            # numbers from a measured percentage.
+            return (box, None, None, 1.0, bar_ratio, evidence)
+        if not self._allow_fallback_ocr(box, scale):
+            return None
+        x, y, bw, bh = box
+        pad = max(2, int(round(2 * scale)))
+        h, w = region.shape[:2]
+        x0, y0 = max(0, x - crop_x - pad), max(0, y - crop_y - pad)
+        x1, y1 = min(w, x + bw - crop_x + pad), min(h, y + bh - crop_y + pad)
+        if x1 <= x0 or y1 <= y0:
+            return None
+        result = self._recognize_hp(region[y0:y1, x0:x1])
+        if result is None:
+            return None
+        cur, maximum, confidence = result
+        ratio = cur / float(maximum)
+        # An abnormal red measurement cannot override its OCR verification.
+        evidence.update(ocr_ratio=ratio, ocr_captured_at=self._fallback_at)
+        return (box, cur, maximum, confidence, ratio, evidence)
+
+    @staticmethod
+    def _hp_text_anomaly(region, box, crop_x, crop_y, scale):
+        """Check text/bar association before allowing an OCR-free reading.
+
+        White-component detection also finds solid effects and name rows. A
+        normal HP row has separated glyphs. Another white text row occupying
+        the proposed bar band indicates an ambiguous association. Both cases
+        require the existing rate-limited numeric OCR verification.
         """
-        scale = frame_width / 1280.0
+        x, y, bw, bh = box
+        x, y = x - crop_x, y - crop_y
+        h, w = region.shape[:2]
+        if x < 0 or y < 0 or x + bw > w or y + bh > h:
+            return "clipped_hp_text"
+        end = min(h, y + bh + round(11 * scale))
+        hsv = cv2.cvtColor(region[y:end, x:x + bw], cv2.COLOR_BGR2HSV)
+        white = cv2.inRange(hsv, (0, 0, 225), (180, 55, 255))
+        columns = np.count_nonzero(white[:bh], axis=0) >= max(2, round(bh * .2))
+        runs = np.count_nonzero(np.diff(np.r_[False, columns, False].astype(np.int8)) == 1)
+        if runs < 4:
+            return "ambiguous_hp_text"
+        band = white[bh + round(2 * scale):]
+        if band.size and np.count_nonzero(
+                np.count_nonzero(band, axis=0) >= max(3, round(3 * scale))) > bw * .25:
+            return "text_overlaps_red_bar"
+        return None
+
+    def read_candidate_crops(self, candidates, *, frame_width: int = 1280):
+        """Apply the same red-first policy to GPU-extracted neighborhoods."""
+        candidates = tuple(candidates)
+        boxes = [item[0] for item in candidates]
         results = []
         for box, crop_x, crop_y, neighborhood in candidates:
-            x, y, bw, bh = box
-            if not self._has_red_health_bar_in_neighborhood(
-                    neighborhood, box, crop_x, crop_y, scale, self.cv):
-                continue
-            pad = max(2, int(round(2 * scale)))
-            x0, y0 = max(0, x - pad), max(0, y - pad)
-            x1, y1 = x + bw + pad, y + bh + pad
-            local = neighborhood[max(0, y0 - crop_y):y1 - crop_y,
-                                 max(0, x0 - crop_x):x1 - crop_x]
-            if local.size == 0:
-                continue
-            big = self.cv.resize(local, None, fx=3, fy=3,
-                                 interpolation=cv2.INTER_CUBIC)
-            if self.work_stats is None:
-                out, _ = self.engine(big, use_det=False, use_cls=False, use_rec=True)
-            else:
-                out, _ = self.work_stats.call(
-                    "enemy_hp_text_ocr",
-                    lambda: self.engine(big, use_det=False, use_cls=False, use_rec=True))
-            if not out:
-                continue
-            text, conf = str(out[0][0]), float(out[0][1])
-            if conf < 0.55:
-                continue
-            hp = _parse_hp(text)
-            if hp is not None:
-                cur, maximum = hp
-                results.append((box, cur, maximum, conf))
+            item = self._read_bar_or_ocr(
+                neighborhood, box, crop_x, crop_y, frame_width / 1280.0, boxes)
+            if item is not None:
+                results.append(item)
         return results
 
     @staticmethod
-    def _has_red_health_bar_in_neighborhood(
-            neighborhood: np.ndarray, box: tuple[int, int, int, int],
-            crop_x: int, crop_y: int, scale: float,
-            backend: RecognitionBackend | None = None) -> bool:
-        """Apply the existing red-bar geometry to a small GPU-readback crop."""
-        h, w = neighborhood.shape[:2]
-        x, y, bw, bh = box
-        x0 = max(0, x - round(12 * scale)) - crop_x
-        x1 = min(crop_x + w, x + bw + round(12 * scale)) - crop_x
-        y0 = max(0, y - round(20 * scale)) - crop_y
-        y1 = min(crop_y + h, y + bh + round(8 * scale)) - crop_y
-        roi = neighborhood[max(0, y0):min(h, y1), max(0, x0):min(w, x1)]
-        if roi.size == 0:
-            return False
-        cv = backend or RecognitionBackend("cpu", "cpu", "CPU")
-        hsv = cv.cvt_color(roi, cv2.COLOR_BGR2HSV)
-        red = cv.bitwise_or(
-            cv.in_range(hsv, (0, 75, 55), (15, 255, 255)),
-            cv.in_range(hsv, (165, 75, 55), (180, 255, 255)))
-        count, _, stats, _ = cv2.connectedComponentsWithStats(red, 8)
-        min_width = max(10, round(0.35 * bw))
-        min_height = max(2, round(2 * scale))
-        return any(stats[i, cv2.CC_STAT_WIDTH] >= min_width and
-                   stats[i, cv2.CC_STAT_HEIGHT] >= min_height and
-                   stats[i, cv2.CC_STAT_AREA] >= min_width * min_height * 0.35
-                   for i in range(1, count))
+    def _health_bar_ratio(region: np.ndarray, box: tuple[int, int, int, int],
+                          crop_x: int, crop_y: int, scale: float,
+                          backend: RecognitionBackend | None = None) -> float | None:
+        return EnemyHpReader._health_bar_measurement(
+            region, box, crop_x, crop_y, scale, backend)[0]
 
     @staticmethod
-    def _has_red_health_bar(full: np.ndarray, box: tuple[int, int, int, int],
-                            backend: RecognitionBackend | None = None) -> bool:
-        """Require red health-bar pixels around the white overhead HP numbers."""
-        h, w = full.shape[:2]
-        scale = w / 1280.0
+    def _health_bar_measurement(region: np.ndarray, box: tuple[int, int, int, int],
+                                crop_x: int, crop_y: int, scale: float,
+                                backend: RecognitionBackend | None = None
+                                ) -> tuple[float | None, str | None]:
+        """Return the measured red ratio and an optional anomaly reason.
+
+        The bar is drawn below the white ``current/maximum`` box, filled from
+        the left, and its right edge aligns with the right edge of that box.
+        The dark unfilled trough is excluded from the numerator. Missing
+        measurements return a None ratio. Anomalous measurements retain their
+        raw ratio for diagnostics and require independent OCR verification.
+        """
+        h, w = region.shape[:2]
         x, y, bw, bh = box
-        x0 = max(0, x - round(12 * scale))
-        x1 = min(w, x + bw + round(12 * scale))
-        y0 = max(0, y - round(20 * scale))
-        y1 = min(h, y + bh + round(8 * scale))
-        roi = full[y0:y1, x0:x1]
+        top = round(2 * scale)
+        bottom = round(11 * scale)
+        left = round(130 * scale)
+        right = round(20 * scale)
+        y0 = max(crop_y, y + bh + top)
+        y1 = min(crop_y + h, y + bh + bottom)
+        x0 = max(crop_x, x - left)
+        x1 = min(crop_x + w, x + bw + right)
+        if x1 <= x0 or y1 <= y0:
+            return None, "missing_red_bar"
+        roi = region[y0 - crop_y:y1 - crop_y, x0 - crop_x:x1 - crop_x]
         if roi.size == 0:
-            return False
+            return None, "missing_red_bar"
         cv = backend or RecognitionBackend("cpu", "cpu", "CPU")
         hsv = cv.cvt_color(roi, cv2.COLOR_BGR2HSV)
         red = cv.bitwise_or(
             cv.in_range(hsv, (0, 75, 55), (15, 255, 255)),
             cv.in_range(hsv, (165, 75, 55), (180, 255, 255)))
         count, _, stats, _ = cv.connected_components(red, 8)
-        min_width = max(10, round(0.35 * bw))
+        min_width = max(2, round(2 * scale))
         min_height = max(2, round(2 * scale))
-        return any(stats[i, cv2.CC_STAT_WIDTH] >= min_width and
-                   stats[i, cv2.CC_STAT_HEIGHT] >= min_height and
-                   stats[i, cv2.CC_STAT_AREA] >= min_width * min_height * 0.35
-                   for i in range(1, count))
+        best = None
+        components = []
+        for i in range(1, count):
+            cw = int(stats[i, cv2.CC_STAT_WIDTH])
+            ch = int(stats[i, cv2.CC_STAT_HEIGHT])
+            area = int(stats[i, cv2.CC_STAT_AREA])
+            if cw < min_width or ch < min_height:
+                continue
+            if area * 20 < 7 * cw * ch:
+                continue
+            components.append((area, cw))
+            if best is None or area > best[0] or (area == best[0] and cw > best[2]):
+                cx = int(stats[i, cv2.CC_STAT_LEFT]) + x0
+                best = (area, cx, cw, ch)
+        if best is None:
+            return None, "missing_red_bar"
+        area, fill_left, fill_width, ch = best
+        fill_right = fill_left + fill_width
+        bar_right = max(fill_right, x + bw + round(1 * scale))
+        total = bar_right - fill_left
+        if total <= 0:
+            return None, "missing_red_bar"
+        ratio = max(0.0, min(1.0, fill_width / float(total)))
+        anomaly = None
+        if (fill_left <= x0 or fill_right >= x1 or x + bw >= crop_x + w
+                or y + bh + bottom > crop_y + h or y + bh + top < crop_y):
+            anomaly = "clipped_red_bar"
+        elif fill_width < ch or area < 0.60 * fill_width * ch:
+            anomaly = "irregular_red_bar"
+        elif fill_right > x + bw + max(4, round(4 * scale)):
+            anomaly = "misaligned_red_bar"
+        elif sum(a for a, width in components if width >= min_width) > area * 1.4:
+            anomaly = "fragmented_red_bar"
+        return ratio, anomaly
+
+    @staticmethod
+    def _has_red_health_bar_in_neighborhood(
+            neighborhood: np.ndarray, box: tuple[int, int, int, int],
+            crop_x: int, crop_y: int, scale: float,
+            backend: RecognitionBackend | None = None) -> bool:
+        """Apply the red-bar geometry to a small GPU-readback crop."""
+        return EnemyHpReader._health_bar_ratio(
+            neighborhood, box, crop_x, crop_y, scale, backend) is not None
+
+    @staticmethod
+    def _has_red_health_bar(full: np.ndarray, box: tuple[int, int, int, int],
+                            backend: RecognitionBackend | None = None) -> bool:
+        """Require a red health-bar fill below the white overhead HP numbers."""
+        return EnemyHpReader._health_bar_ratio(
+            full, box, 0, 0, full.shape[1] / 1280.0, backend) is not None
 
     def locked_target(self, full: np.ndarray, detections) -> str | None:
         """只在血量左下方确有锁定圈时读取名字，不用目标的移动或掉血推测切锁。"""
         h, w = full.shape[:2]
         s = w / 1280.0
         targets = set()
-        for (x, y, bw, bh), _cur, maximum, confidence in detections:
-            if confidence < 0.80 or maximum < 1000 or not 0.10 * h <= y <= 0.75 * h:
+        for item in detections:
+            (x, y, bw, bh), _cur, maximum, confidence = item[:4]
+            bar_only = len(item) > 5 and item[5].get("bar_only", False)
+            if (confidence < 0.80 or (not bar_only and (maximum or 0) < 1000)
+                    or not 0.10 * h <= y <= 0.75 * h):
                 continue
             x0, y0 = max(0, x - round(190 * s)), min(h, y + round(10 * s))
             x1, y1 = max(0, x - round(10 * s)), min(h, y + round(125 * s))
@@ -909,7 +1016,8 @@ class EnemyHpSearchScheduler:
             if index is None:
                 track.misses += 1
                 continue
-            box, _cur, _maximum, confidence = detections[index]
+            box = detections[index][0]
+            confidence = detections[index][3]
             if float(confidence) < self.low_confidence:
                 track.misses += 1
                 continue
@@ -1064,7 +1172,8 @@ class EnemyHpScanner(threading.Thread):
     def latest(self) -> EnemyHpResult | None:
         with self._lock:
             if self._error is not None:
-                raise RuntimeError(f"敌方GPU/混合识别失败：{self._error}") from self._error
+                error, self._error = self._error, None
+                raise RuntimeError(f"敌方GPU/混合识别失败：{error}") from error
             return self._result
 
     @property
@@ -1073,22 +1182,41 @@ class EnemyHpScanner(threading.Thread):
         with self._lock:
             return int(self._frame is not None)
 
+    def _task_is_superseded(self, task, pending=()) -> bool:
+        """Also check the newer snapshot already moved into a device slot."""
+        with self._lock:
+            latest = self._frame
+        return ((latest is not None and latest[3] == task[3] and latest[2] > task[2])
+                or any(other[3] == task[3] and other[2] > task[2] for other, _ in pending))
+
     def run(self) -> None:
-        if (getattr(self.reader, 'backend', None) == 'hybrid' and self.reader.hybrid_search is not None
-                and isinstance(self.search_scheduler, EnemyHpSearchScheduler)):
+        hybrid = (getattr(self.reader, 'backend', None) == 'hybrid' and
+                  self.reader.hybrid_search is not None and
+                  isinstance(self.search_scheduler, EnemyHpSearchScheduler))
+        while not self._stop_evt.is_set():
             try:
-                self._run_hybrid()
+                if hybrid:
+                    self._run_hybrid()
+                else:
+                    self._consume()
+                return
             except Exception as exc:
                 with self._lock:
+                    if self._stop_evt.is_set():
+                        return
                     self._error = exc
-                for slot, pending in enumerate(self.reader.hybrid_search.pending):
-                    if pending is not None:
-                        try:
-                            self.reader.hybrid_search.collect(slot)
-                        except Exception:
-                            pass
-            return
-        self._consume()
+                    self._result = None
+                if hybrid:
+                    search = self.reader.hybrid_search
+                    for slot, pending in enumerate(search.pending):
+                        if pending is not None:
+                            try:
+                                search.collect(slot)
+                            except Exception:
+                                pass
+                    self._search_generation = None
+                # Device operations stay serialized on their owning thread.
+                self._stop_evt.wait(min(max(self.interval, 0.25), 1.0))
 
     def _run_hybrid(self):
         """Queue the next due search while the previous result is in flight.
@@ -1135,10 +1263,14 @@ class EnemyHpScanner(threading.Thread):
             pending.pop(0)
             with self._lock:
                 stale = task[3] != self._generation or self._stop_evt.is_set()
+            superseded = self._task_is_superseded(task, pending)
             try:
                 if slot is not None:
                     self.reader._prefetched = (task[0], slot)
-                if not stale:
+                # A newer same-match snapshot has already replaced this task.
+                # Collect any device result for buffer hygiene, but do not run
+                # OCR or publish an older frame after the newer one exists.
+                if not stale and not superseded:
                     self._consume(task)
             finally:
                 self.reader._prefetched = None
@@ -1181,16 +1313,15 @@ class EnemyHpScanner(threading.Thread):
                                                     **read_kwargs)
                     res = scheduled_ocr("enemy_hp_ocr", recognize)()
                 except Exception as exc:
-                    if self.reader.backend in {"gpu", "hybrid"}:
-                        with self._lock:
-                            if generation == self._generation and match_id == self._match_id:
-                                self._error = exc
-                        if single is not None:
-                            return
-                        continue
-                    if self.search_scheduler is not None:
-                        self.search_scheduler.reset()
-                    res = []
+                    with self._lock:
+                        if generation == self._generation and match_id == self._match_id:
+                            self._error = exc
+                            self._result = None
+                    self._search_generation = None
+                    if single is not None:
+                        return
+                    self._stop_evt.wait(min(max(self.interval, 0.25), 1.0))
+                    continue
                 target = None
                 if self.track_locked_target:
                     try:
@@ -1213,6 +1344,7 @@ class EnemyHpScanner(threading.Thread):
                         self._result = EnemyHpResult(match_id, captured_at,
                                                      time.perf_counter(), tuple(res),
                                                      target if isinstance(target, str) else None)
+                        self._error = None
                 del frame, read_args, task
             if single is not None:
                 return

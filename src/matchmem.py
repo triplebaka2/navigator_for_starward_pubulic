@@ -38,6 +38,8 @@ class UnitRecord:
     ko_count: int = 0
     provisional: bool = True
     hp_history: list[tuple[float, int | None]] = field(default_factory=list)
+    hp_ratio_history: list[dict] = field(default_factory=list)
+    hp_observation: dict = field(default_factory=dict)
     state: dict = field(default_factory=dict)
     hp_evidence: EnemyHpEvidence = field(default_factory=EnemyHpEvidence)
 
@@ -56,6 +58,7 @@ class UnitRecord:
             "ko_count": self.ko_count,
             "provisional": self.provisional,
             "hp_history": [[round(t, 2), v] for t, v in self.hp_history],
+            "hp_ratio_history": list(self.hp_ratio_history),
         }
 
 
@@ -73,6 +76,7 @@ class MatchMemory:
         self._next_uid = 1
         self._slot_count = {"team": 0, "enemy": 0}
         self._last_hp_sample: dict[int, float] = {}
+        self._last_ratio_sample: dict[int, float] = {}
         self._saved = False
 
     # ------------------------------------------------------------------
@@ -84,6 +88,7 @@ class MatchMemory:
         self._next_uid = 1
         self._slot_count = {"team": 0, "enemy": 0}
         self._last_hp_sample.clear()
+        self._last_ratio_sample.clear()
         self._saved = False
         self.started_at = time.perf_counter() if now is None else float(now)
         self.match_id = match_id
@@ -122,6 +127,12 @@ class MatchMemory:
                     uid = self._create_unit(t, now)
                 elif uid not in self.units:
                     uid = self._create_unit(t, now)
+                else:
+                    # Transfer ownership. A temporarily missing track can
+                    # reappear beside this one and must then match anew.
+                    for previous, bound in list(self._bind.items()):
+                        if bound == uid:
+                            del self._bind[previous]
                 self._bind[t.id] = uid
                 active_uids.add(uid)
             rec = self.units.get(uid)
@@ -129,15 +140,22 @@ class MatchMemory:
                 self._apply(rec, t, now)
         for rec in self.units.values():
             if rec.last_seen != now:
-                rec.hp_evidence.miss()
-                rec.state["low"] = 0
+                # One missed OCR scan should not erase a confirmed low sample.
+                # EnemyHpEvidence expires its short window by capture time.
+                rec.hp_evidence.miss(preserve_low=True)
+                rec.state["low"] = rec.hp_evidence.low
         return list(self.units.values())
 
     def _match_unit(self, t, active_uids: set[int]) -> int | None:
         best: tuple[float, UnitRecord] | None = None
         max_hp = t.meta.get("max")
         for rec in self.units.values():
-            if rec.uid in active_uids:
+            age = t.last_seen - rec.last_seen
+            if rec.uid in active_uids or rec.side != t.side or age > 2 * self.tracks.ttl:
+                continue
+            # Bridge a short HUD transition only with a matching numeric
+            # maximum and nearby position. Never carry a latch indefinitely.
+            if age > self.tracks.ttl and (not max_hp or rec.max_hp != max_hp):
                 continue
             if rec.max_hp and max_hp and abs(rec.max_hp - max_hp) > 4:
                 continue  # 同一单位的最大血量不变；差太多就是另一个人
@@ -150,8 +168,13 @@ class MatchMemory:
                 cx, cy = _center(t.box)
                 rx, ry = _center(rec.box)
                 dist = ((cx - rx) ** 2 + (cy - ry) ** 2) ** 0.5
+                if dist > self.tracks.max_dist:
+                    continue
                 score += max(0.0, 3.0 - dist / 150.0)
-            if rec.state.get("ko") and t.ratio is not None and t.ratio > 0.85:
+            effective_ratio = t.ratio
+            if effective_ratio is None and t.value is not None and max_hp:
+                effective_ratio = max(0.0, min(1.0, t.value / float(max_hp)))
+            if rec.state.get("ko") and effective_ratio is not None and effective_ratio > 0.85:
                 score += 2.0  # 刚重生，满血出现在附近
             if score >= 2.0 and (best is None or score > best[0]):
                 best = (score, rec)
@@ -174,20 +197,59 @@ class MatchMemory:
         rec.seen += 1
         rec.provisional = rec.seen < 2
         rec.box = t.box
+        bar_only = t.meta.get("bar_only", False)
         if t.side == "enemy" and t.kind == "hp":
-            maximum = t.meta.get("max", 0)
-            respawn = bool(rec.state.get("ko") and t.ratio is not None and t.ratio > 0.9)
-            accepted = rec.hp_evidence.observe(t.value or 0, maximum, now, t.id,
+            maximum = None if bar_only else t.meta.get("max", 0)
+            current = None if bar_only else t.value
+            bar_ratio = t.meta.get("bar_ratio")
+            ocr_ratio = t.meta.get("ocr_ratio")
+            confidence = None if bar_only else t.meta.get("confidence")
+            if ocr_ratio is None and maximum and t.value is not None:
+                ocr_ratio = t.value / float(maximum)
+            effective_ratio = t.ratio
+            if effective_ratio is None and t.value is not None and maximum:
+                effective_ratio = max(0.0, min(1.0, t.value / float(maximum)))
+            respawn = bool(rec.state.get("ko") and effective_ratio is not None
+                           and effective_ratio > 0.9)
+            accepted = rec.hp_evidence.observe(current, maximum, t.ratio, now, t.id,
                                                respawn=respawn)
             rec.state["low"] = rec.hp_evidence.low
+            rec.hp_observation = {
+                "captured_at": now, "track_id": t.id,
+                "box": list(t.meta.get("candidate_box", t.box)),
+                "current": current, "maximum": maximum,
+                "bar_ratio": bar_ratio, "ocr_ratio": ocr_ratio,
+                "ratio": effective_ratio,
+                "ratio_source": t.meta.get("ratio_source",
+                    "bar" if bar_ratio is not None else
+                    "ocr" if "bar_ratio" in t.meta else "legacy_unknown"),
+                "bar_anomaly": t.meta.get("bar_anomaly"),
+                "difference": (abs(bar_ratio - ocr_ratio)
+                               if bar_ratio is not None and ocr_ratio is not None else None),
+                "ocr_confidence": confidence,
+                "ocr_reused": t.meta.get("ocr_reused"),
+                "ocr_captured_at": t.meta.get("ocr_captured_at"),
+                "accepted": accepted, "low_count": rec.hp_evidence.low,
+            }
+            last_ratio = self._last_ratio_sample.get(rec.uid, -1e9)
+            if now - last_ratio >= 1.0:
+                rec.hp_ratio_history.append({
+                    "t": round(now - self.started_at, 2), **rec.hp_observation})
+                if len(rec.hp_ratio_history) > 1800:
+                    del rec.hp_ratio_history[:-1800]
+                self._last_ratio_sample[rec.uid] = now
             if not accepted:
                 if rec.hp_evidence.maximum is not None and maximum != rec.hp_evidence.maximum:
                     rec.state["max_conflict"] = maximum
                 return
-            rec.max_hp = rec.hp_evidence.maximum
+            if not bar_only:
+                rec.max_hp = rec.hp_evidence.maximum
+            rec.provisional = False
             rec.state.pop("max_conflict", None)
-        rec.hp = t.value if t.value is not None else rec.hp
-        rec.ratio = t.ratio if t.ratio is not None else rec.ratio
+        else:
+            effective_ratio = t.ratio
+        rec.hp = None if bar_only else (t.value if t.value is not None else rec.hp)
+        rec.ratio = effective_ratio if effective_ratio is not None else rec.ratio
         if t.meta.get("max"):
             new_max = int(t.meta["max"])
             if rec.max_hp is None:

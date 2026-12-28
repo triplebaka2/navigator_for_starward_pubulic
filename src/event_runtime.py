@@ -1,11 +1,35 @@
 """对局提醒的短时重试，以及屏幕锁定目标变化的连续确认。"""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from src.matchmem import UnitRecord
 
 
 AWAKEN_EVENTS = frozenset({"self_awaken", "mate_awaken", "enemy_awaken"})
 TRANSITION_RETRY_EVENTS = AWAKEN_EVENTS | {"match_start"}
+URGENT_COMBAT_EVENTS = frozenset({
+    "hp_low_self", "hp_low_mate", "hp_low_enemy", "mate_focus", "double_lock",
+    "self_down", "mate_down", "self_awaken_down", "mate_awaken_down",
+    "team_down", "enemy_down",
+})
+AMBIENCE_EVENTS = frozenset({"game_start", "match_start"})
+
+
+def _dispatch_priority(event: str | tuple[int, int], priorities: dict[str, int] | None = None) -> int:
+    if priorities is not None and isinstance(event, str):
+        configured = priorities.get(event)
+        if type(configured) is int and 0 <= configured <= 3:
+            return configured
+    if event in AWAKEN_EVENTS:
+        return 0
+    if event in URGENT_COMBAT_EVENTS or event == "hp_low_enemy":
+        return 1
+    if event in AMBIENCE_EVENTS:
+        return 3
+    return 2
 
 
 @dataclass
@@ -14,19 +38,43 @@ class PendingEvent:
     kind: str | None
     expires_at: float
     match_id: int | None
+    target: UnitRecord | None = None
+    captured_at: float | None = None
+    attempts: dict = field(default_factory=dict)
 
 
 class EventRetryQueue:
     """语音忙时保留仍有效的提醒，下一帧继续尝试。"""
 
-    def __init__(self) -> None:
-        self.pending: dict[str, PendingEvent] = {}
+    def __init__(self, priorities: dict[str, int] | None = None) -> None:
+        self.pending: dict[str | tuple[int, int], PendingEvent] = {}
+        self.priorities = dict(priorities or {})
 
     def clear(self) -> None:
         self.pending.clear()
 
-    def cancel(self, event: str) -> None:
+    def cancel(self, event: str | tuple[int, int]) -> None:
         self.pending.pop(event, None)
+
+    def observe_enemy(self, unit: UnitRecord, now: float, *, match_id: int,
+                      captured_at: float) -> bool:
+        """Queue one fresh low per target. Disarm only on successful dispatch."""
+        key = (match_id, unit.uid)
+        if unit.ratio is None:
+            return False
+        if unit.ratio >= .25:
+            self.cancel(key)
+            if unit.ratio > .35:
+                unit.state["armed"] = True
+            return False
+        if not unit.state.get("armed", True):
+            return False
+        pending = self.pending.get(key)
+        if pending is not None and now <= pending.expires_at:
+            return False
+        self.pending[key] = PendingEvent(f"敌人血量低 {unit.ratio:.0%}", None, now + 8.,
+                                         match_id, unit, captured_at)
+        return True
 
     def enqueue(self, event: str, message: str, now: float, *,
                 match_id: int | None, kind: str | None = None,
@@ -40,17 +88,26 @@ class EventRetryQueue:
         for event, item in list(self.pending.items()):
             if now > item.expires_at or (item.match_id is not None and item.match_id != match_id):
                 self.cancel(event)
-        for event, item in list(self.pending.items()):
+        ordered = sorted(self.pending.items(),
+                         key=lambda pair: _dispatch_priority(
+                             "hp_low_enemy" if pair[1].target is not None else pair[0],
+                             self.priorities))
+        for key, item in ordered:
+            event = "hp_low_enemy" if item.target is not None else key
             # 开局和已确认觉醒事件在过渡画面中仍有效。语音正忙时继续
             # 重试，不要等 HUD 恢复；这些事件仍由 match_id 限定在本局内。
             if (item.match_id is not None and not readable
                     and event not in TRANSITION_RETRY_EVENTS):
                 continue
             extra = {"avatar_kind": item.kind} if item.kind else {}
+            if item.target is not None:
+                extra["enemy_alert"] = item
             result = binder.fire(event, item.message, avatar, **extra)
             if result.skipped:
                 return None  # 当前语音未结束；其它事件也不能插播。
-            self.cancel(event)
+            if item.target is not None:
+                item.target.state["armed"] = False
+            self.cancel(key)
             if result.note:
                 print(f"[{event}] {result.note}")
             return event

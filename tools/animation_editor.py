@@ -536,7 +536,7 @@ class AnimationEditor(ttk.Frame):
             catalog = PngCatalog(self.rig.folder)
             rig = LayerMapDialog(self, catalog, layout=self.rig.layout,
                                   pose_names=self.rig.pose_names, expression_flows=self.rig.expression_flows,
-                                   verify=verify).result
+                                  verify=verify).result
             if rig is not None:
                 rig = rig.with_expression_presets(self.rig.expression_presets)
         except (OSError, ValueError) as exc:

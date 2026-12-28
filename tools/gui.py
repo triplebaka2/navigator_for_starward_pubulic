@@ -40,14 +40,19 @@ from PIL import Image, ImageTk  # noqa: E402
 
 from src.config import CLOSED_RUNTIME, PORTABLE_WORKBENCH_MARKER, ROOT, load_config  # noqa: E402
 from src.diagnostics import load_settings as load_diagnostic_settings, save_settings as save_diagnostic_settings  # noqa: E402
-from src.event_recognition import (EVENT_KEYS, load_enemy_hp_backend,
+from src.event_recognition import (CONFIGURABLE_EVENT_KEYS, DEFAULTS as EVENT_DEFAULTS,
+                                   DEFAULT_EVENT_PRIORITIES, PRIORITY_EVENT_KEYS,
+                                   load_enemy_hp_backend, load_event_priorities,
                                    load_recognition_backend, save_recognition_backend,
                                    load_settings as load_event_recognition_settings,
+                                   save_event_priorities,
                                    save_enemy_hp_backend,
                                    save_settings as save_event_recognition_settings)  # noqa: E402
 from src.audio_settings import gain, load_master, save_master, scaled_wav  # noqa: E402
 from src.characters import CharacterStore, load_avatar  # noqa: E402
 from src.notifier import Notifier  # noqa: E402
+from src.startup_check import (check_startup, mark_startup_checked,
+                               startup_was_checked)  # noqa: E402
 from src.radio_frame import compose_radio, radio_fit  # noqa: E402
 from src.scenes import SceneDetector  # noqa: E402
 from src.subtitles import (DISPLAY_LANGUAGES, LANGUAGES, load_subtitles, save_subtitles,
@@ -65,6 +70,7 @@ except ModuleNotFoundError as exc:
         raise
 
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+LOG_BATCH_LINES = 200
 _AV_LABEL = dict(AVATAR_CHOICES)
 _AV_KEY = {v: k for k, v in AVATAR_CHOICES}
 RECOGNITION_MODE_LABELS = {
@@ -154,7 +160,8 @@ class Runner:
         self.name = name
         self.log = log
         self.proc: subprocess.Popen | None = None
-        self.q: queue.Queue[str] = queue.Queue()
+        self.q: queue.Queue[tuple[int, str]] = queue.Queue()
+        self.generation = 0
 
     @property
     def alive(self) -> bool:
@@ -180,18 +187,19 @@ class Runner:
         except OSError as exc:
             self.log(f"无法启动 {self.name}：{exc}")
             return False
-        threading.Thread(target=self._pump, daemon=True).start()
+        self.generation += 1
+        threading.Thread(target=self._pump, args=(self.proc, self.generation), daemon=True).start()
         self.log(f"▶ {' '.join(args)}")
         return True
 
-    def _pump(self) -> None:
-        proc = self.proc
+    def _pump(self, proc, generation: int) -> None:
         assert proc and proc.stdout
         for line in proc.stdout:
-            self.q.put(line.rstrip())
+            self.q.put((generation, line.rstrip()))
         code = proc.wait()
-        self.q.put(f"■ {self.name} 结束（退出码 {code}）")
-        self.proc = None
+        self.q.put((generation, f"■ {self.name} 结束（退出码 {code}）"))
+        # Keep the completed handle until start replaces it. The pump for an
+        # older process must never clear a newly launched preview.
 
     def stop(self) -> None:
         if self.proc and self.proc.poll() is None:
@@ -208,8 +216,9 @@ class App(tk.Tk):
         super().__init__()
         self.edition = edition
         self.public_client = edition == "customer" and (ROOT / PORTABLE_WORKBENCH_MARKER).is_file()
-        self.title({"training": "星之翼领航员 · 训练版", "editor": "星之翼领航员 · 编辑工具"}
-                   .get(edition, "星之翼领航员"))
+        self._startup_check_done = not self.public_client or startup_was_checked(ROOT)
+        self.title({"training": "领航员 · 训练版", "editor": "领航员 · 编辑工具"}
+                   .get(edition, "领航员"))
         icon = Path(__file__).with_name("app.ico")
         if os.name == "nt" and icon.is_file():
             self.iconbitmap(default=str(icon))
@@ -397,7 +406,7 @@ class App(tk.Tk):
     def _build_sidebar(self) -> None:
         brand = ttk.Frame(self.sidebar, style="Sidebar.TFrame", padding=(16, 22, 12, 18))
         brand.pack(fill="x")
-        ttk.Label(brand, text="星之翼领航员", style="SidebarTitle.TLabel").pack(anchor="w")
+        ttk.Label(brand, text="领航员", style="SidebarTitle.TLabel").pack(anchor="w")
         ttk.Label(brand, text="屏幕识别 · 语音与形象", style="SidebarCaption.TLabel").pack(
             anchor="w", pady=(4, 0))
 
@@ -477,7 +486,7 @@ class App(tk.Tk):
 
         cards = (
             ("游戏窗口", self.home_window_state, "按当前窗口标题查找；游戏最小化时无法采集"),
-            ("辅助状态", self.home_run_state, "启动后会显示预览、识别与语音提醒状态"),
+            ("领航员状态", self.home_run_state, "启动后会显示预览、识别与语音提醒状态"),
             ("模型设置", self.home_model_state, "显示运行设置中的模型文件；实际加载结果见日志"),
             ("当前角色", self.home_role_state, "角色配置、语音绑定和形象设置独立保存"),
         )
@@ -496,7 +505,7 @@ class App(tk.Tk):
         actions.columnconfigure(0, weight=1)
         ttk.Label(actions, text="快速开始", style="PageTitle.TLabel",
                   font=("Segoe UI Semibold", 15)).grid(row=0, column=0, sticky="w")
-        ttk.Label(actions, text="打开游戏并保持窗口可见，然后启动辅助。需要调整角色、语音或模型时，进入对应工作区。",
+        ttk.Label(actions, text="打开游戏并保持窗口可见，然后启动领航员。需要调整角色、语音或模型时，进入对应工作区。",
                   style="PageDescription.TLabel", wraplength=780, justify="left").grid(
             row=1, column=0, sticky="w", pady=(5, 12))
         buttons = ttk.Frame(actions, style="App.TFrame")
@@ -765,16 +774,25 @@ class App(tk.Tk):
             self._review_scan()
 
     def _drain(self) -> None:
-        for r in self.runners.values():
-            while not r.q.empty():
-                line = r.q.get()
-                self.log(line)
-                if r.name == "preview":
+        lines = []
+        for r in tuple(self.runners.values()):
+            # Bound each runner's work so noisy output cannot monopolize Tk.
+            # Keep all queued lines and inspect controls before combining text.
+            for _ in range(LOG_BATCH_LINES):
+                try:
+                    entry = r.q.get_nowait()
+                except queue.Empty:
+                    break
+                generation, line = entry if isinstance(entry, tuple) else (None, entry)
+                lines.append(line)
+                if r.name == "preview" and generation == getattr(r, "generation", None):
                     match = re.search(r"OBS 浏览器源：http://127\.0\.0\.1:(\d+)/", line)
                     if match:
                         self.run_overlay_port = int(match.group(1))
-                    if line.startswith("■ preview 结束"):
+                    if line.startswith("■ preview 结束") and not getattr(r, "alive", False):
                         self._run_runtime_stopped()
+        if lines:
+            self.log("\n".join(lines))
         while not self._package_results.empty():
             callback, value, error, window = self._package_results.get_nowait()
             window.grab_release()
@@ -1234,11 +1252,20 @@ class App(tk.Tk):
     # ------------------------------------------------------------------
     def _tab_event_recognition(self, nb) -> ttk.Frame:
         page = ttk.Frame(nb, style="App.TFrame", padding=12)
-        ttk.Label(page, text="选择运行时要检测的事件。关闭某项会跳过对应事件触发；共享识别步骤可能仍为其他事件运行。",
+        canvas = tk.Canvas(page, highlightthickness=0, borderwidth=0)
+        scrollbar = ttk.Scrollbar(page, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
+        content = ttk.Frame(canvas, style="App.TFrame")
+        content_id = canvas.create_window((0, 0), window=content, anchor="nw")
+        content.bind("<Configure>", lambda _event: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda event: canvas.itemconfigure(content_id, width=event.width))
+        ttk.Label(content, text="选择运行时要检测的事件。关闭某项会跳过对应事件触发；共享识别步骤可能仍为其他事件运行。",
                   wraplength=760, justify="left").pack(anchor="w", pady=(0, 4))
-        ttk.Label(page, text="设置自动保存，并在下一次点击「开始运行」时载入；不影响角色页里的语音绑定。",
+        ttk.Label(content, text="设置自动保存，并在下一次点击「开始运行」时载入；不影响角色页里的语音绑定。",
                   foreground="#687789", wraplength=760, justify="left").pack(anchor="w", pady=(0, 10))
-        mode_row = ttk.Frame(page)
+        mode_row = ttk.Frame(content)
         mode_row.pack(fill="x", pady=(0, 4))
         ttk.Label(mode_row, text="全部事件识别模式：").pack(side="left")
         mode_labels = RECOGNITION_MODE_LABELS
@@ -1247,42 +1274,65 @@ class App(tk.Tk):
                                 state="readonly", width=52, values=tuple(mode_labels.values()))
         mode_box.pack(side="left")
         mode_box.bind("<<ComboboxSelected>>", lambda _event: self._recognition_backend_changed())
-        ttk.Label(page, text="混合链用 CPU 处理固定区域和局部跟踪。敌方血量全区搜索、连通域和红条筛选用 PyOpenCL，OCR 用 DirectML。设备能力不足时停止。",
+        ttk.Label(content, text="混合链用 CPU 处理固定区域和局部跟踪。敌方血量全区搜索、连通域和红条筛选用 PyOpenCL，OCR 用 DirectML。设备能力不足时停止。",
                   foreground="#687789", wraplength=760).pack(anchor="w", pady=(0, 6))
-        controls = ttk.Frame(page)
+        controls = ttk.Frame(content)
         controls.pack(fill="x", pady=(0, 8))
         ttk.Button(controls, text="全部开启", command=lambda: self._set_all_event_recognition(True)).pack(side="left")
         ttk.Button(controls, text="全部关闭", command=lambda: self._set_all_event_recognition(False)).pack(
             side="left", padx=6)
 
         self.event_recognition_vars = {
-            key: tk.BooleanVar(value=self.event_recognition_settings.get(key, True))
-            for key in EVENT_KEYS
+            key: tk.BooleanVar(value=self.event_recognition_settings.get(key, EVENT_DEFAULTS[key]))
+            for key in CONFIGURABLE_EVENT_KEYS
         }
         # Compatibility aliases for existing integrations/tests; the controls live only on this page.
         self.run_enemy_hp = self.event_recognition_vars["hp_low_enemy"]
         self.run_lock_switch = self.event_recognition_vars["lock_switch"]
         groups = (
             ("启动与对局", ("game_start", "match_start")),
-            ("结算与 MVP", ("match_win", "match_lose", "mvp_self", "mvp_mate")),
+            ("结算", ("match_win", "match_lose")),
             ("觉醒与击落", ("self_awaken", "mate_awaken", "enemy_awaken", "self_down",
                             "mate_down", "self_awaken_down", "mate_awaken_down")),
             ("血量与锁定", ("hp_low_self", "hp_low_mate", "hp_low_enemy", "mate_focus",
                             "double_lock", "lock_switch")),
-            ("战力与能量", ("team_down", "enemy_down", "ult_ready", "ult_fifty")),
+            ("战力与能量", ("enemy_down", "ult_ready", "ult_fifty")),
         )
-        body = ttk.Frame(page)
-        body.pack(fill="both", expand=True)
+        body = ttk.Frame(content)
+        body.pack(fill="x")
         for index, (title, keys) in enumerate(groups):
             box = ttk.LabelFrame(body, text=title, padding=(10, 6))
             box.grid(row=index // 2, column=index % 2, sticky="nsew", padx=5, pady=5)
             for row, key in enumerate(keys):
                 label = EVENT_LABELS.get(key, key)
+                if key == "lock_switch":
+                    label = "切锁识别（锁圈/名字，默认关闭）"
                 ttk.Checkbutton(box, text=label, variable=self.event_recognition_vars[key],
                                 command=self._event_recognition_changed).grid(
                                     row=row // 2, column=row % 2, sticky="w", padx=(0, 12), pady=2)
             body.columnconfigure(index % 2, weight=1, uniform="event-settings")
             body.rowconfigure(index // 2, weight=1)
+
+        self.event_priority_vars = {}
+        self.event_priorities = load_event_priorities()
+        priority_box = ttk.LabelFrame(content, text="事件播报优先级", padding=(10, 6))
+        priority_box.pack(fill="x", padx=5, pady=(8, 5))
+        ttk.Label(priority_box, text="语音忙时先播高优先级事件；同级按触发顺序。结算与 MVP 播报保留原有结算优先策略。",
+                  foreground="#687789").grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 4))
+        priority_labels = ("最高", "高", "普通", "低")
+        for index, key in enumerate(PRIORITY_EVENT_KEYS):
+            row, column = divmod(index, 2)
+            ttk.Label(priority_box, text=EVENT_LABELS.get(key, key)).grid(
+                row=row + 1, column=column * 2, sticky="w", padx=(0, 6), pady=2)
+            value = self.event_priorities.get(key, DEFAULT_EVENT_PRIORITIES[key])
+            variable = tk.StringVar(value=priority_labels[value])
+            self.event_priority_vars[key] = variable
+            selector = ttk.Combobox(priority_box, textvariable=variable, state="readonly",
+                                    width=8, values=priority_labels)
+            selector.grid(row=row + 1, column=column * 2 + 1, sticky="w", padx=(0, 18), pady=2)
+            selector.bind("<<ComboboxSelected>>", self._event_priority_changed)
+        priority_box.columnconfigure(0, weight=1)
+        priority_box.columnconfigure(2, weight=1)
         return page
 
     def _event_recognition_changed(self) -> None:
@@ -1292,6 +1342,21 @@ class App(tk.Tk):
         try:
             save_event_recognition_settings(self.event_recognition_settings)
             self.status.set("事件识别设置已保存（下次开始运行生效）")
+        except OSError as exc:
+            messagebox.showerror("设置未保存", str(exc), parent=self)
+
+    def _event_priority_changed(self, _event=None) -> None:
+        priority_values = {"最高": 0, "高": 1, "普通": 2, "低": 3}
+        priorities = {
+            key: priority_values.get(variable.get(), DEFAULT_EVENT_PRIORITIES[key])
+            for key, variable in self.event_priority_vars.items()
+        }
+        priorities.update({key: self.event_priorities.get(key, DEFAULT_EVENT_PRIORITIES[key])
+                           for key in DEFAULT_EVENT_PRIORITIES if key not in priorities})
+        try:
+            save_event_priorities(priorities)
+            self.event_priorities = priorities
+            self.status.set("事件播报优先级已保存")
         except OSError as exc:
             messagebox.showerror("设置未保存", str(exc), parent=self)
 
@@ -2411,8 +2476,7 @@ class App(tk.Tk):
         keyrow = ttk.Frame(advanced)
         keyrow.grid(row=1, column=0, sticky="ew", pady=(4, 0))
         ttk.Label(keyrow, text="切锁按键").pack(side="left")
-        self.lock_key_var = tk.StringVar(
-            value=self._key_label(self.hotkeys.get("lock_switch", "")))
+        self.lock_key_var = tk.StringVar(value="")
         ttk.Entry(keyrow, textvariable=self.lock_key_var, width=6,
                   state="readonly").pack(side="left", padx=4)
         ttk.Button(keyrow, text="录制按键", command=self._lock_key_record).pack(side="left")
@@ -2534,8 +2598,6 @@ class App(tk.Tk):
         self._bind_show_voices(select_first=True)
         source = "屏幕识别" if key not in MANUAL_EVENTS else "仅能试触发，尚无可靠的屏幕识别信号"
         self.bind_tip.set(f"{EVENT_LABELS.get(key, key)}：{source}。未绑语音时用默认 TTS。")
-        if key == "lock_switch":
-            self.bind_tip.set("切换锁定：通过可见锁定圈旁的玩家名连续确认目标变化；需启用敌人血量 OCR。")
 
     def _bind_show_voices(self, *, select_first: bool = False) -> None:
         keep = self._bind_voice
@@ -3524,6 +3586,37 @@ class App(tk.Tk):
     def _run_start(self) -> None:
         if self._package_busy or self.runners["preview"].alive:
             return
+        selected_backend = self.run_recognition_backend.get()
+        if self.public_client and not self._startup_check_done:
+            report = check_startup(ROOT, selected_backend)
+            if report.install_errors:
+                messagebox.showerror("首次运行检查未通过", "\n".join(report.install_errors), parent=self)
+                return
+            if report.backend_error:
+                if selected_backend == "cpu":
+                    messagebox.showerror("CPU 兼容检查未通过", report.backend_error, parent=self)
+                    return
+                if not messagebox.askyesno(
+                        "GPU 模式暂不可用",
+                        f"{report.backend_error}\n\n要改用 CPU 常规模式继续吗？",
+                        parent=self):
+                    return
+                report = check_startup(ROOT, "cpu")
+                if not report.ok:
+                    messagebox.showerror("兼容检查未通过",
+                                         "\n".join((*report.install_errors,
+                                                    *((report.backend_error,) if report.backend_error else ()))),
+                                         parent=self)
+                    return
+                self.run_recognition_backend.set("cpu")
+                self._run_recognition_backend_changed()
+            self._startup_check_done = True
+            mark_startup_checked(ROOT)
+            messagebox.showinfo(
+                "首次运行检查",
+                "基本运行环境检查通过。\nGPU 模式仅检查 OpenCL/DirectML 可用性；"
+                "真实 OCR 会在启动识别时初始化，暂未执行合成画面推理。",
+                parent=self)
         if self.run_drag_preview is not None:
             self._run_set_drag(False, quiet=True)
         if self.edition != "customer" and not self._character_save_current():
@@ -3547,9 +3640,10 @@ class App(tk.Tk):
         if not self.run_voice.get():
             args.append("--no-voice")
         event_settings = {key: bool(var.get()) for key, var in self.event_recognition_vars.items()}
-        if not (event_settings.get("hp_low_enemy", True) or event_settings.get("lock_switch", True)):
+        if not (event_settings.get("hp_low_enemy", True) or
+                event_settings.get("lock_switch", False)):
             args.append("--no-enemy-hp")
-        if not event_settings.get("lock_switch", True):
+        if not event_settings.get("lock_switch", False):
             args.append("--no-lock-switch")
         if self.run_avatar.get():
             if not avatar["radio_frame"]:

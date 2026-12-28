@@ -16,6 +16,18 @@ from .recognition_backend import RecognitionBackend
 
 MATE_KO_EVIDENCE_SECONDS = 1.5
 TEAM_POWER_CONFIRM_SAMPLES = 3
+SELF_AWAKEN_EMPTY_PERCENT = 15
+
+
+def self_awaken_gauge_is_empty(value: int | float | None) -> bool:
+    """Treat a readable self awakening gauge below 15 percent as empty."""
+    if value is None:
+        return False
+    try:
+        percent = float(value)
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(percent) and 0.0 <= percent < SELF_AWAKEN_EMPTY_PERCENT
 
 
 class MateDefeatDetector:

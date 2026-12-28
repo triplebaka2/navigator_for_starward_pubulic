@@ -192,7 +192,7 @@ def check_release_package(root: Path, *, allow_unbound_timelines: bool = False,
     for item in config.get("targets", []):
         if item.get("template"):
             resource(item["template"])
-    if require_runtime and (not (root / "星之翼辅助.exe").is_file()
+    if require_runtime and (not (root / "领航员.exe").is_file()
                             or not (root / "_internal").is_dir()):
         raise ValueError("发布包缺少 EXE 或 _internal")
     return {"characters": len(store.characters), "voices": len(wavs), "bindings": count,

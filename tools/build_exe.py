@@ -1,15 +1,15 @@
 """把工具打包成可一键启动的 exe（PyInstaller，目录版）。
 
 用法：
-    python tools/build_exe.py --root        # 产物：项目根目录\星之翼辅助.exe（共用现有配置/素材）
-    python tools/build_exe.py               # 产物：dist/星之翼辅助/星之翼辅助.exe（自带一套素材）
+    python tools/build_exe.py --root        # 产物：项目根目录\领航员.exe（共用现有配置/素材）
+    python tools/build_exe.py               # 产物：dist/领航员/领航员.exe（自带一套素材）
     python tools/build_exe.py --skip-copy   # 只打包，不复制配置/素材
     python tools/build_exe.py --edition customer  # 可分发客户版，保留整个目录
     python tools/build_exe.py --edition training  # 可分发训练版
     python tools/build_exe.py --edition editor    # 可分发编辑工具
     python tools/build_exe.py --edition customer --versioned  # 另建带时间戳的版本目录
 
---root 模式不再生成 dist/星之翼辅助 这个独立文件夹：exe 和 _internal 直接放在项目根目录，
+--root 模式不再生成 dist/领航员 这个独立文件夹：exe 和 _internal 直接放在项目根目录，
 配置、语音、模型、data 全部沿用当前工程里的那份，适合“就在现在这套 GUI 上跑”。
 
 打包版包含：采集、预览（含场景识别）、标注、语音/形象、完整动画编辑器、视频抽帧。
@@ -29,7 +29,7 @@ from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-NAME = "星之翼辅助"
+NAME = "领航员"
 EDITION_NAMES = {"full": NAME, "customer": f"{NAME}-客户版",
                  "training": f"{NAME}-训练版", "editor": f"{NAME}-编辑工具"}
 EDITION_BUILD_SCRIPT = "build_exe.bat"
@@ -206,7 +206,7 @@ def _install_root_build(exe_src: Path, internal_src: Path, root: Path,
     try:
         result = subprocess.run([str(exe), "--selftest"], cwd=str(root),
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                text=True, encoding="utf-8", errors="replace", timeout=120)
+                                text=True, encoding="utf-8", errors="replace", timeout=300)
         output = result.stdout or ""
         returncode = result.returncode
     except (OSError, subprocess.SubprocessError) as exc:

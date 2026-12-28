@@ -28,6 +28,7 @@ import numpy as np  # noqa: E402
 from src.capture import FpsMeter, RegionTracker, make_grabber  # noqa: E402
 from src.config import ROOT, load_config  # noqa: E402
 from src.diagnostics import append_record  # noqa: E402
+from src.enemy_hp_diagnostics import EnemyHpDiagnostics  # noqa: E402
 from src.resource_monitor import ResourceMonitor  # noqa: E402
 from src.recognition_budget import RecognitionBudget, scheduled_ocr  # noqa: E402
 from src.work_stats import WorkStats  # noqa: E402
@@ -35,10 +36,14 @@ from src.characters import CharacterStore, load_avatar  # noqa: E402
 from src.cutin import Avatar  # noqa: E402
 from src.recognition_backend import RecognitionBackend  # noqa: E402
 from src.detector import YoloOnnxDetector  # noqa: E402 - compatibility for integrations/tests; never instantiated
-from src.hud import (HP_BARS, HPBars, TeamBars, TeamReading,  # noqa: E402
+from src.hud import (HP_BARS, HPBars, TeamBars, TeamReading, MATE_AWAKEN_METER,  # noqa: E402
                      _color_masks, find_edge_arrows, find_gauge, find_yellow_arrows,
                      mate_awaken_fill_ratio,
                      hp_ratio, hp_rects, order_rows)
+# Keep the concrete implementation type separate from the public constructor
+# name. Tests and integrations replace ``HPBars`` with a lightweight factory,
+# which must continue using the original one-argument ``read`` contract.
+_HPBars_IMPLEMENTATION_TYPE = HPBars
 from src.notifier import Notifier  # noqa: E402
 from src.audio_settings import gain, load_master  # noqa: E402
 from src.scenes import RosterEntry, SceneDetector  # noqa: E402
@@ -48,10 +53,11 @@ from src.event_runtime import (AWAKEN_EVENTS, EventRetryQueue, HysteresisLatch,
                                RearmConfirmation, TargetSwitchTracker)  # noqa: E402
 from src.state import MatchState  # noqa: E402
 from src.matchmem import MatchMemory  # noqa: E402
-from src.knockdown import KnockdownTracker, MateDefeatDetector  # noqa: E402
+from src.knockdown import (KnockdownTracker, MateDefeatDetector,
+                           self_awaken_gauge_is_empty)  # noqa: E402
 from src.trackmem import TrackDet  # noqa: E402
 from src.voicebind import EVENT_TEXT, TriggerResult, VoiceBinder, load_actions  # noqa: E402
-from src.event_recognition import (load_recognition_backend,
+from src.event_recognition import (load_event_priorities, load_recognition_backend,
                                    load_settings as load_event_recognition_settings)  # noqa: E402
 from src.recognition_regions import (RecognitionPlan, TEAM_REGIONS, GAUGE_REGION, ARROW_REGIONS,
                                       AWAKEN_REGION,
@@ -78,7 +84,7 @@ HP_REARM_RATIO = 0.35
 FOCUS_IDLE = 5.0      # 这么久没出现任何红/黄箭头，判定敌人去打队友了
 DOUBLE_LOCK_SECONDS = 2.0  # 至少两枚红/黄箭头连续出现的确认时间
 HUD_FRAME_STRIDE = 4       # 常规 HUD CV 每 4 个处理帧采样，降低持续识别占用
-ENEMY_SCAN_HUD_STRIDE = 2  # 每 2 个 HUD 采样提交最新帧；慢 OCR 不阻塞主循环
+ENEMY_SCAN_HUD_STRIDE = 2  # 每 2 个 HUD 采样提交最新帧；降低持续 OCR 占用
 ENEMY_SCAN_PERIOD = HUD_FRAME_STRIDE * ENEMY_SCAN_HUD_STRIDE
 ENEMY_SCAN_PHASE = HUD_FRAME_STRIDE // 2
 MODEL_INTERVAL = 0.25       # 高频CV优先，模型补漏保持4Hz以缩短提示延迟
@@ -89,8 +95,8 @@ SCENE_INTERVAL = 0.50      # 场景检测2Hz；结算OCR在后台执行
 AWAKEN_INTERVAL = 0.50     # 关键词觉醒 OCR 采样；降低持续无颜色门控时的占用
 AWAKEN_COOLDOWN = 6.0      # 同一方觉醒的最短间隔
 RESULT_INTERVAL = 1.0      # HUD 不可见时才跑结算 OCR，避免影响对局帧率
-HUD_EXIT_GRACE = 8.0       # HUD 短暂消失只暂停读取，不清空本局档案
-TRANSITION_GRACE = 12.0    # 觉醒过渡保护的最长 HUD 缺失时间
+HUD_EXIT_GRACE = 15.0      # 给自机击落/复活留出HUD空窗；无明确场景时延后结束兜底
+TRANSITION_GRACE = 12.0    # 觉醒过渡保护上限；对局HUD曾出现后需由场景证据结束
 ENEMY_RESULT_MAX_AGE = 3.0  # 按截图时间淘汰后台 OCR 旧结果
 
 
@@ -435,6 +441,9 @@ def main(argv: list[str] | None = None) -> int:
             function, items = work_stats.call, (stage, function, *items)
         return executor.submit(scheduled_ocr(priority, function, *items))
     event_enabled = load_event_recognition_settings()
+    event_priorities = load_event_priorities()
+    mvp_events_enabled = bool(event_enabled.get("mvp_self", False) or
+                              event_enabled.get("mvp_mate", False))
     plan = RecognitionPlan.from_events(event_enabled, enemy_hp=not args.no_enemy_hp and not args.no_ocr,
                                        lock_switch=not args.no_lock_switch)
     awaken_enabled, result_enabled, arrow_events_enabled = plan.awaken, plan.results, plan.arrows
@@ -557,7 +566,8 @@ def main(argv: list[str] | None = None) -> int:
             enemy_scan = EnemyHpScanner(
                 enemy_hp_reader,
                 interval=0.05, work_stats=work_stats,
-                track_locked_target=(event_enabled["lock_switch"] and not args.no_lock_switch))
+                track_locked_target=bool(event_enabled.get("lock_switch", False) and
+                                         not args.no_lock_switch))
             enemy_scan.start()
         except Exception as exc:
             if backend.requires_gpu_ocr:
@@ -609,7 +619,15 @@ def main(argv: list[str] | None = None) -> int:
             avatar = None
 
     binder.start_runtime(avatar, event_enabled)
-    event_queue = EventRetryQueue()
+    event_queue = EventRetryQueue(event_priorities)
+
+    def clear_pending_events(*, keep: tuple[str, ...] = ()) -> None:
+        # A skipped welcome is queued on the same frame as the lobby/loading
+        # transition cleanup; preserve it so the next frame can retry.
+        for pending_event in list(event_queue.pending):
+            if pending_event not in keep:
+                event_queue.cancel(pending_event)
+
     target_switch = TargetSwitchTracker()
     last_evidence: dict = {}
     event_counts: collections.Counter[str] = collections.Counter()
@@ -622,15 +640,16 @@ def main(argv: list[str] | None = None) -> int:
 
     attempts = {}
 
-    def observed_fire(event: str, msg: str = "", avatar=None, **extra):
+    def observed_fire(event: str, msg: str = "", avatar=None, *, enemy_alert=None, **extra):
         if not event_enabled.get(event, True):
             return TriggerResult(note="事件识别已关闭")
         alert_started = time.perf_counter()
         tracing = args.event_evidence or args.performance_stats
         if tracing:
-            if event not in event_queue.pending and event not in result_queue.events:
-                attempts.pop(event, None)
-            first, previous_attempt, stage, waits, match = attempts.get(
+            history = enemy_alert.attempts if enemy_alert is not None else attempts
+            if enemy_alert is None and event not in event_queue.pending and event not in result_queue.events:
+                history.pop(event, None)
+            first, previous_attempt, stage, waits, match = history.get(
                 event, (alert_started, alert_started, '', {}, state.match_id))
             if match != state.match_id:
                 first, stage, waits, match = alert_started, '', {}, state.match_id
@@ -653,9 +672,9 @@ def main(argv: list[str] | None = None) -> int:
         alert_elapsed_ms = (time.perf_counter() - alert_started) * 1000.0
         if tracing:
             if result.skipped:
-                attempts[event] = first, alert_started, result.wait_stage, waits, match
+                history[event] = first, alert_started, result.wait_stage, waits, match
             else:
-                attempts.pop(event, None)
+                history.pop(event, None)
         if not result.skipped:
             event_counts[event] += 1
             alert_latency_ms.append(alert_elapsed_ms)
@@ -695,6 +714,7 @@ def main(argv: list[str] | None = None) -> int:
                     "ult_fifty": "HUD OCR 数值达到50且提醒已重新武装",
                     "hp_low_self": "自身血量数值或血条比例达到低血量阈值",
                     "hp_low_mate": "队友血量数值或血条比例达到低血量阈值",
+                    "hp_low_enemy": "单次有效红条低于25%；红条异常时使用限频OCR复核比例",
                     "enemy_down": "敌方战力连续采样确认减少",
                     "self_awaken": "觉醒特写画面识别",
                     "mate_awaken": "觉醒特写画面识别",
@@ -705,6 +725,9 @@ def main(argv: list[str] | None = None) -> int:
                 "thresholds": {"hp_low": HP_LOW, "hp_low_ratio": HP_LOW_RATIO,
                                "gold_ready": READY_ON, "no_arrow_seconds": FOCUS_IDLE},
             }
+            if enemy_alert is not None:
+                evidence.update(enemy_uid=enemy_alert.target.uid,
+                                enemy_captured_at=enemy_alert.captured_at)
             if args.event_evidence:
                 last_evidence.clear()
                 last_evidence.update(evidence)
@@ -721,18 +744,13 @@ def main(argv: list[str] | None = None) -> int:
         if not event_enabled.get(event, True):
             event_queue.cancel(event)
             return
-        extra = {"avatar_kind": kind} if kind else {}
-        result = observed_fire(event, msg, avatar, **extra)
-        if result.skipped:
-            event_queue.enqueue(event, msg or EVENT_TEXT.get(event, ""), time.perf_counter(),
-                                match_id=state.match_id if event != "game_start" else None,
-                                kind=kind,
-                                ttl=(None if event in AWAKEN_EVENTS else
-                                     5.0 if event in ("lock_switch", "mate_focus") else 8.0))
-        else:
-            event_queue.cancel(event)
-        if result.note:
-            print(f"[{event}] {result.note}")
+        # Collect the frame's observations before choosing a voice, so a
+        # late-in-frame urgent alert is not blocked by an earlier ordinary one.
+        event_queue.enqueue(event, msg or EVENT_TEXT.get(event, ""), time.perf_counter(),
+                            match_id=state.match_id if event != "game_start" else None,
+                            kind=kind,
+                            ttl=(None if event in AWAKEN_EVENTS else
+                                 5.0 if event in ("lock_switch", "mate_focus") else 8.0))
 
     ult_fifty_latch = HysteresisLatch(50, 45, confirm=3)
     ready = False
@@ -757,6 +775,7 @@ def main(argv: list[str] | None = None) -> int:
     hp_bar_sampled = {key: False for key in hp_armed}
     units: list = []
     last_enemy_stamp = 0.0
+    last_enemy_error_at = -1e9
     last_arrow_at = 0.0   # 上一次看到红/黄箭头的时间
     focus_sent = False    # 本轮"无箭头"是否已经报过，等箭头出现再重新武装
     double_lock_since = 0.0
@@ -770,6 +789,7 @@ def main(argv: list[str] | None = None) -> int:
     memory_match_id: int | None = None
     hud_readable = False
     has_hud = False
+    last_hud_sample_at = -1e9
     window_seen = False
     had_match = False
     result_tracker = ResultScreenTracker()
@@ -785,7 +805,7 @@ def main(argv: list[str] | None = None) -> int:
     splash_checked_match: int | None = None
     last_scene_at = 0.0
     last_awaken_at = 0.0
-    last_welcome = 0.0
+    last_awaken_evidence_at = -1e9
     roster_at = 0.0
     awaken_fired: dict[str, float] = {}
     roster: list[RosterEntry] = []
@@ -835,6 +855,8 @@ def main(argv: list[str] | None = None) -> int:
         cv2.namedWindow("STW preview", cv2.WINDOW_NORMAL)
         cv2.namedWindow("STW ROI zoom", cv2.WINDOW_NORMAL)
 
+    enemy_hp_diagnostics = (EnemyHpDiagnostics() if args.event_evidence and
+                            enemy_scan is not None else None)
     frames = 0
     vals: Counter = Counter()
     t0 = time.perf_counter()
@@ -994,8 +1016,7 @@ def main(argv: list[str] | None = None) -> int:
                       victory_decision is not None or
                       (not loss_completed and not win_completed))):
                     splash = None
-                    if ((event_enabled["mvp_self"] or event_enabled["mvp_mate"]) and
-                            splash_checked_match != state.match_id and
+                    if (mvp_events_enabled and splash_checked_match != state.match_id and
                             (not has_hud or result_tracker.pending or result_visible or
                              result_queue.waiting)):
                         # 特写判断只做一次模板匹配，可以跟场景节奏采样，不受 OCR 限速。
@@ -1039,14 +1060,16 @@ def main(argv: list[str] | None = None) -> int:
                         if (awaken_future_match == state.match_id and
                                 awaken_future_at >= ocr_valid_after and
                                 0 <= nowp - awaken_future_at <= 2.5 and side and
+                                np.isfinite(score) and score >= 0.65 and
                                 not (result_visible or result_queue.waiting or result_tracker.pending)):
                             awaken_side, awaken_conf = side, score
+                            last_awaken_evidence_at = awaken_future_at
                         awaken_sampled = True
                     except Exception as exc:
                         if backend.requires_gpu_ocr:
                             raise RuntimeError(f"GPU模式觉醒OCR运行失败：{exc}") from exc
                     awaken_future = None
-                if awaken_side:
+                if awaken_side and (not has_hud or last_hud_sample_at < awaken_future_at):
                     scene_key = "awaken"
                 elif scene_key == "":
                     if (awaken_enabled and awaken_side is None and awaken_detector is not None and
@@ -1063,7 +1086,7 @@ def main(argv: list[str] | None = None) -> int:
                         else:
                             awaken_sampled = True
                     if (state.scene == "awaken" and not awaken_sampled and
-                          nowp - last_awaken_at <= 2.5):
+                          0 <= nowp - last_awaken_evidence_at <= 2.5):
                         scene_key = "awaken"  # 下一次特写采样前保持暂停读取
 
             if args.performance_stats:
@@ -1077,6 +1100,10 @@ def main(argv: list[str] | None = None) -> int:
                 hsv_regions = list(TEAM_REGIONS)
                 if plan.gauge:
                     hsv_regions.append(GAUGE_REGION)
+                # HPBars and mate-awaken fill share these small HSV ROIs.
+                # Keep the cache narrow so it does not enlarge the converted
+                # area beyond the fixed bars that are already read each tick.
+                hsv_regions.extend((*HP_BARS.values(), MATE_AWAKEN_METER))
                 if arrow_events_enabled:
                     hsv_regions.extend(ARROW_REGIONS)
                 hud_hsv = (backend.cvt_color(ref, cv2.COLOR_BGR2HSV) if backend.is_gpu else
@@ -1084,7 +1111,13 @@ def main(argv: list[str] | None = None) -> int:
                 hud_masks = _color_masks(ref, hud_hsv, TEAM_REGIONS, backend=backend)
                 # Preserve absolute coordinates while searching only the HUD regions.
                 tr = team_reader.read_global(ref, hud_hsv, hud_masks, TEAM_REGIONS)
-                bars = hp_bars.read(ref) or {}
+                if isinstance(hp_bars, _HPBars_IMPLEMENTATION_TYPE):
+                    bars = hp_bars.read(ref, hsv=hud_hsv) or {}
+                else:
+                    # Keep compatibility with lightweight integrations and
+                    # test doubles that still expose the original one-argument
+                    # HPBars.read contract.
+                    bars = hp_bars.read(ref) or {}
                 cv_gauge = find_gauge(ref, hud_hsv, backend=backend) if plan.gauge and tr.rows and bars else None
                 if cv_gauge is not None:
                     gbox = cv_gauge
@@ -1095,6 +1128,7 @@ def main(argv: list[str] | None = None) -> int:
                     last_model_at = -1e9
                 loc = model_loc
                 has_hud = _hud_present(tr.rows, bars, loc)
+                last_hud_sample_at = nowp
                 if args.performance_stats:
                     stage_ms["hud_prepare"] = (time.perf_counter() - stage_started) * 1000.0
 
@@ -1143,11 +1177,10 @@ def main(argv: list[str] | None = None) -> int:
             if not window_seen and (in_match or startup_scene_ready):
                 window_seen = True
                 if not in_match:
-                    last_welcome = nowp
                     alert("game_start", "游戏已启动")
 
             if memory_match_id is not None and (not in_match or memory_match_id != state.match_id):
-                event_queue.clear()
+                clear_pending_events(keep=("game_start",))
                 target_switch.reset()
                 mem.finish()
                 knockdowns.reset()
@@ -1158,7 +1191,7 @@ def main(argv: list[str] | None = None) -> int:
                 if enemy_scan is not None:
                     enemy_scan.set_match(None)
             if in_match and memory_match_id != state.match_id:
-                event_queue.clear()
+                clear_pending_events(keep=("game_start",))
                 target_switch.reset()
                 if not roster_for_next_match:
                     roster = []
@@ -1220,9 +1253,10 @@ def main(argv: list[str] | None = None) -> int:
                 roster_future = submit_work(roster_executor, "roster_ocr", _read_roster_sample,
                                             roster_detector, ref, roster_generation, nowp)
             if scene_key == "lobby" and state.confirmed_scene == "lobby":
-                if had_match and nowp - last_welcome >= 120.0:
+                # A confirmed return to the lobby is itself the de-duplication
+                # boundary: announce once, then clear had_match until next match.
+                if had_match:
                     had_match = False
-                    last_welcome = nowp
                     alert("game_start", "游戏已启动")
                     print("[场景] 回到大厅")
             if state.scene_changed and scene_key in ("lobby", "loading"):
@@ -1232,7 +1266,7 @@ def main(argv: list[str] | None = None) -> int:
                     if not result_ocr_future.cancel():
                         result_detector = None
                     result_ocr_future = None
-                event_queue.clear()
+                clear_pending_events(keep=("game_start",))
                 target_switch.reset()
                 result_tracker.reset()
                 queued_result = (result_queue.match_id == state.match_id and
@@ -1248,15 +1282,13 @@ def main(argv: list[str] | None = None) -> int:
                 roster_at = 0.0 if scene_key == "lobby" else roster_at
             if result_sample is not None:
                 outcome, board, splash, mvp = result_sample
-                if (splash is not None and state.match_id > 0 and
-                        (event_enabled["mvp_self"] or event_enabled["mvp_mate"]) and
+                if (splash is not None and state.match_id > 0 and mvp_events_enabled and
                         result_tracker.completed_match != state.match_id):
                     if splash_checked_match != state.match_id:
                         splash_checked_match = state.match_id
                         splash_mvp = mvp
                     mvp = splash_mvp
-                elif not (board and result_tracker.pending and
-                          (event_enabled["mvp_self"] or event_enabled["mvp_mate"])):
+                elif not (board and result_tracker.pending and mvp_events_enabled):
                     mvp = None
                 was_pending = result_tracker.pending
                 # MVP/data-board detection remains a fallback for missed VICTORY
@@ -1277,7 +1309,7 @@ def main(argv: list[str] | None = None) -> int:
             if sent_result:
                 print(f"[场景] 结算播报：{sent_result}")
             if result_queue.waiting or result_queue.events or sent_result:
-                event_queue.clear()  # 结算播报优先，不重播已结束的战况。
+                clear_pending_events(keep=("game_start",))  # 结算播报优先，不重播已结束的战况。
 
             if awaken_side and in_match and nowp - awaken_fired.get(awaken_side, -1e9) >= AWAKEN_COOLDOWN:
                 awaken_fired[awaken_side] = nowp
@@ -1303,6 +1335,8 @@ def main(argv: list[str] | None = None) -> int:
             hud_readable = state.readable
             if not hud_readable:
                 # HUD 恢复后立刻刷新数字，避免沿用过渡前的读数。
+                for confirmation in (*hp_low_confirmation.values(), *hp_rearm_confirmation.values()):
+                    confirmation.reset()
                 last_hp_number_at = -1e9
                 last_arrow_at = nowp
                 arrows = []
@@ -1430,37 +1464,51 @@ def main(argv: list[str] | None = None) -> int:
 
                     # 敌人头顶的「当前/最大」血量：后台 OCR + 轨迹跟随
                     if enemy_scan is not None:
-                        result = enemy_scan.latest()
+                        try:
+                            result = enemy_scan.latest()
+                        except RuntimeError as exc:
+                            result = None
+                            if nowp - last_enemy_error_at >= 5.0:
+                                print(f"[识别恢复] {exc}；后台将自动重试")
+                                last_enemy_error_at = nowp
                         if result is not None and result.is_current(
-                                state.match_id, state.started_at, time.perf_counter(),
+                                state.match_id, state.started_at,
+                                nowp if args.video else time.perf_counter(),
                                 after=last_enemy_stamp, max_age=ENEMY_RESULT_MAX_AGE):
                             stamp = result.captured_at
                             last_enemy_stamp = stamp
-                            if (event_enabled["lock_switch"] and
-                                    target_switch.observe(result.locked_target, stamp)):
-                                event_queue.cancel("lock_switch")
-                                alert("lock_switch", "切换锁定")
-                            dets = [TrackDet(box=b, side="enemy",
-                                              kind="hp",
-                                              value=cur, ratio=cur / float(mx),
-                                              meta={"max": mx, "match_id": result.match_id,
-                                                    "captured_at": stamp})
-                                     for b, cur, mx, _conf in result.detections]
+                            target_switch.observe(result.locked_target, stamp)
+                            dets = [TrackDet(
+                                box=item[0], side="enemy", kind="hp",
+                                value=item[1], ratio=item[4],
+                                meta={"max": item[2], "confidence": item[3],
+                                      "match_id": result.match_id,
+                                      "captured_at": stamp, "candidate_box": item[0],
+                                      **(item[5] if len(item) > 5 and
+                                         isinstance(item[5], dict) else {})})
+                                for item in result.detections]
                             units = mem.update(dets, now=stamp)
+                            if enemy_hp_diagnostics is not None:
+                                enemy_hp_diagnostics.submit({
+                                    "session_id": session_id, "match_id": result.match_id,
+                                    "captured_at": stamp,
+                                    "completed_at": result.completed_at,
+                                    "units": [{"uid": u.uid, "side": u.side,
+                                               "armed": u.state.get("armed", True),
+                                               "low_samples": list(u.hp_evidence.low_samples),
+                                               **u.hp_observation}
+                                              for u in units if u.side == "enemy" and
+                                              u.hp_observation.get("captured_at") == stamp],
+                                })
                             for u in units:
                                 if (not event_enabled["hp_low_enemy"] or
-                                        u.side != "enemy" or u.seen < 2
+                                        u.side != "enemy"
                                         or u.ratio is None
                                         or u.state.get("updated_at") != stamp):
                                     continue
-                                if u.state.get("armed", True) and u.state["low"] >= 2:
-                                    alert("hp_low_enemy",
-                                          f"敌人血量低 {u.ratio:.0%}")
-                                    u.state["armed"] = False
+                                if event_queue.observe_enemy(u, time.perf_counter(),
+                                                             match_id=state.match_id, captured_at=stamp):
                                     alerts += 1
-                                elif not u.state.get("armed", True) and u.ratio > 0.35:
-                                    event_queue.cancel("hp_low_enemy")
-                                    u.state["armed"] = True
 
                     cur = (team.team, team.enemy)
                     if cur != cand:
@@ -1471,9 +1519,6 @@ def main(argv: list[str] | None = None) -> int:
                         if stable is not None:
                             if event_enabled["enemy_down"] and cand[1] < stable[1]:
                                 alert("enemy_down", "敌方战力减少")
-                                alerts += 1
-                            if event_enabled["team_down"] and cand[0] < stable[0]:
-                                alert("team_down", "友方战力减少")
                                 alerts += 1
                         stable = cand
 
@@ -1488,9 +1533,9 @@ def main(argv: list[str] | None = None) -> int:
                             if not hp_armed[k]:
                                 hp_rearm_confirmation[k].reset()
                             continue
-                        source, observed = evidence
-                        low, rearm = _hp_low_flags(source, observed)
-                        sample_at = hp_number_result_at if source == "value" else nowp
+                        hp_source, observed = evidence
+                        low, rearm = _hp_low_flags(hp_source, observed)
+                        sample_at = hp_number_result_at if hp_source == "value" else nowp
                         if hp_armed[k]:
                             if _hp_low_confirmed(
                                     hp_low_confirmation[k],
@@ -1523,8 +1568,9 @@ def main(argv: list[str] | None = None) -> int:
             roi = ref[y:y + h, x:x + w]
 
             tc = time.perf_counter()
-            last = (reader.read(roi) if hud_readable and
-                    (event_enabled["ult_fifty"] or event_enabled["ult_ready"])
+            read_gauge_value = (event_enabled["ult_fifty"] or event_enabled["ult_ready"] or
+                                event_enabled["self_awaken_down"])
+            last = (reader.read(roi) if hud_readable and read_gauge_value
                     else Reading(None, 0.0, []))
             td = time.perf_counter()
             if args.performance_stats:
@@ -1537,9 +1583,13 @@ def main(argv: list[str] | None = None) -> int:
                     last_cue_at = nowp
                     cues = mate_defeat_detector.read(ref)
                     cue_sampled = True
+                    if (event_enabled["self_awaken_down"] and cv_gauge is not None and
+                            self_awaken_gauge_is_empty(last.value)):
+                        cues.add("self_ult_zero")
                 current_hp = {key: hp[key] if bars.get(key) is not None else None for key in hp}
                 mate_fill_sampled = bool(event_enabled["mate_awaken_down"] and cue_sampled and hud_readable)
-                mate_fill_ratio = mate_awaken_fill_ratio(ref, backend) if mate_fill_sampled else None
+                mate_fill_ratio = (mate_awaken_fill_ratio(ref, backend, hsv=hud_hsv)
+                                   if mate_fill_sampled else None)
                 # The default 0 of an unlocated row (including a vanished cached
                 # model box) is not evidence that team power dropped to zero.
                 team_power = None
@@ -1767,6 +1817,10 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 next_frame_at = time.perf_counter()
     finally:
+        if enemy_hp_diagnostics is not None:
+            diagnostic_status = enemy_hp_diagnostics.close()
+            if any(diagnostic_status.values()):
+                print(f"[诊断] 敌方HP记录队列 {diagnostic_status}")
         if resource_monitor is not None:
             resource_monitor.stop()
         grabber.close()

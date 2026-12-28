@@ -372,10 +372,10 @@ class OpenClEnemyHpCandidates:
         mf = cl.mem_flags
         result = []
         for x, y, box_width, box_height in boxes:
-            x0 = max(0, x - round(12 * scale))
-            y0 = max(0, y - round(20 * scale))
-            x1 = min(ref_width, x + box_width + round(12 * scale))
-            y1 = min(ref_height, y + box_height + round(8 * scale))
+            x0 = max(0, x - round(130 * scale))
+            y0 = max(0, y - round(2 * scale))
+            x1 = min(ref_width, x + box_width + round(20 * scale))
+            y1 = min(ref_height, y + box_height + round(11 * scale))
             crop_width, crop_height = x1 - x0, y1 - y0
             if crop_width <= 0 or crop_height <= 0:
                 continue

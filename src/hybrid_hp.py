@@ -55,27 +55,29 @@ __kernel void first12(__global const int *s,__global const int *ids,__global int
         }
     }
 }
-// Pack the twelve red neighborhoods into one image with a blank row between
+// Pack the twelve red bar bands into one image with a blank row between
 // tiles. This keeps 8-connected components isolated even for overlapping ROIs.
 __kernel void red_tiles(__global const uchar *frame,__global const int *boxes,
-                        __global uchar *mask,int w,int h,int tw,int th,int dx,int dy,int below) {
+                        __global uchar *mask,int w,int h,int tw,int th,int left,
+                        int right,int top) {
     int p=get_global_id(0), row=p/tw, u=p%tw, v=row%th;
     __global const int *b=boxes+5*(row/th);
-    int x=b[0]-dx+u,y=b[1]-dy+v;
+    int x=b[0]-left+u,y=b[1]+b[3]+top+v;
     mask[p]=0;
-    if(!b[2] || u>=b[2]+2*dx || v>=b[3]+dy+below || x<0 || x>=w || y<0 || y>=h) return;
+    if(!b[2] || v>=th-1 || u>=b[2]+left+right || x<0 || x>=w || y<0 || y>=h) return;
     uchar3 c=vload3(y*w+x,frame);
     int r=c.z,g=c.y,blue=c.x,d=r-min(g,blue);
     if(r<55 || r<max(g,blue) || sat(r,d)<75) return;
     int hue=((g-blue)*convert_int_rte(122880.0f/d)+2048)>>12;
     mask[p]=abs(hue)<=15;
 }
-__kernel void validate_red(__global const int *s,__global int *boxes,int tw,int th,int mh) {
+__kernel void validate_red(__global const int *s,__global int *boxes,int tw,int th,
+                           int min_width,int min_height) {
     int i=5*get_global_id(0),area=s[i+4];
     if(!area) return;
     __global int *b=boxes+5*(s[i+1]/th);
-    int mw=max(10,convert_int_rte(0.35f*b[2]));
-    if(s[i+2]-s[i]+1>=mw && s[i+3]-s[i+1]+1>=mh && area*20>=7*mw*mh)
+    int cw=s[i+2]-s[i]+1,ch=s[i+3]-s[i+1]+1;
+    if(cw>=min_width && ch>=min_height && area*20>=7*cw*ch)
         atomic_or(b+4,1);
 }
 """
@@ -107,9 +109,10 @@ class HybridSearch:
             return self.cl.Buffer(self.context, self.cl.mem_flags.READ_WRITE, size)
 
         s = w / 1280.0
-        self.dx, self.dy, self.below = round(12*s), round(20*s), round(8*s)
-        self.tw = int(160*s) + 2*self.dx
-        self.th = int(14*s) + self.dy + self.below + 1
+        self.left, self.right = round(130*s), round(20*s)
+        self.top, self.bottom = round(2*s), round(11*s)
+        self.tw = int(160*s) + self.left + self.right
+        self.th = max(1, self.bottom - self.top) + 1  # blank row isolates tiles
         size = max(w*h, self.tw*self.th*12)
         self.mask, self.tmp = buffer(size), buffer(size)
         self.parents, self.stats = buffer(4*size), buffer(20*size)
@@ -158,9 +161,11 @@ class HybridSearch:
         self._run('first12', 1, self.stats, self.ids, boxes)
         pixels = self.tw*self.th*12
         self._run('red_tiles', pixels, src, boxes, self.mask, w, h, self.tw, self.th,
-                  self.dx, self.dy, self.below)
+                  self.left, self.right, self.top)
         self._label(self.tw, self.th*12)
-        self._run('validate_red', pixels, self.stats, boxes, self.tw, self.th, max(2, round(2*s)))
+        min_dim = max(2, round(2*s))
+        self._run('validate_red', pixels, self.stats, boxes, self.tw, self.th,
+                  min_dim, min_dim)
         result = np.empty((12, 5), np.int32)
         download = cl.enqueue_copy(queue, result, boxes, is_blocking=False)
         queue.flush()
